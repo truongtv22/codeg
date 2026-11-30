@@ -622,7 +622,9 @@ mod tests {
             Some(AcpEvent::BackgroundActivity { outstanding: 1, .. })
         ));
         let parser = AntigravityParser {
-            base_dirs: vec![configured.clone()],
+            base_dir: configured.clone(),
+            legacy_dir: None,
+            extra_dirs: Vec::new(),
             fallback: Some(default),
         };
         assert!(parser.get_conversation("session").is_ok());
