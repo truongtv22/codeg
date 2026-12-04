@@ -23,6 +23,7 @@ use crate::acp::delegation::types::{DelegationError, DelegationOutcome, Delegati
 use crate::acp::internal_bus::InternalEventBus;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::session_state::{SessionState, TurnStatusWriter};
+use crate::acp::types::TurnCompletionOrigin;
 use crate::acp::types::{AcpEvent, ConnectionStatus, EventEnvelope};
 use crate::db::entities::conversation::ConversationStatus;
 use crate::db::error::DbError;
@@ -379,7 +380,7 @@ pub(crate) async fn handle_event(
             }
             Ok(())
         }
-        AcpEvent::TurnComplete { stop_reason, .. } => {
+        AcpEvent::TurnComplete { origin, stop_reason, .. } => {
             // Centralized status transition: when the agent reports the turn
             // is done, flip the conversation row and re-broadcast the change
             // as `ConversationStatusChanged`. This lives in the lifecycle
@@ -455,7 +456,7 @@ pub(crate) async fn handle_event(
             // If this conversation was spawned by a delegation, resolve the
             // pending broker call. The broker maps the outcome onto the
             // parent's `tool_use_id` via the registered `call_id`.
-            if let Some(b) = broker {
+            if let Some(b) = broker.filter(|_| *origin == TurnCompletionOrigin::Prompt) {
                 forward_turn_complete_to_broker(
                     db_conn,
                     b.as_ref(),
@@ -4091,6 +4092,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -4125,6 +4127,7 @@ mod tests {
             seq,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -4189,6 +4192,7 @@ mod tests {
             seq: 4,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -4261,6 +4265,7 @@ mod tests {
                 seq: 1,
                 connection_id: "c1".to_string(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "ext-1".into(),
                     stop_reason: stop_reason.into(),
                     agent_type: "open_code".into(),
@@ -4301,6 +4306,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "cancelled".into(),
                 agent_type: "claude_code".into(),
@@ -4337,6 +4343,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -4621,6 +4628,7 @@ mod tests {
             session_id: "s".into(),
         }));
         assert!(is_lifecycle_relevant(&AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "s".into(),
             stop_reason: "end_turn".into(),
             agent_type: "claude_code".into(),
@@ -4745,6 +4753,7 @@ mod tests {
 
         // Other event arms must never trigger teardown.
         assert!(!is_dispatcher_terminal(&AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "s".into(),
             stop_reason: "end_turn".into(),
             agent_type: "claude_code".into(),
@@ -4897,6 +4906,7 @@ mod tests {
             seq: 2,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-final".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -4983,6 +4993,7 @@ mod tests {
             seq: 3,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-dropped".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -5049,6 +5060,7 @@ mod tests {
             seq: 1,
             connection_id: "gone-child".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "codex".into(),
@@ -5102,6 +5114,7 @@ mod tests {
                 seq: 1,
                 connection_id: "gone".to_string(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "s".into(),
                     stop_reason: "end_turn".into(),
                     agent_type: "claude_code".into(),
@@ -5175,6 +5188,7 @@ mod tests {
             seq: 201,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-200".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),

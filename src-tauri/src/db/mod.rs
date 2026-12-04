@@ -21,14 +21,19 @@ pub struct AppDatabase {
     pub conn: DatabaseConnection,
 }
 
+/// A debug desktop build: it shares the installed app's data directory, so
+/// what it keeps there under fixed names gets names of its own — its
+/// database, and its assistants' directories.
+pub(crate) const DEV_DATA: bool = cfg!(all(debug_assertions, feature = "tauri-runtime"));
+
 pub(crate) fn database_file_name() -> &'static str {
     // devshell-db: remote-dev devshell build shares the production db on
-    // purpose (user call). Plain debug desktop builds keep the isolated
-    // `codeg-dev.db` so dev migrations never touch release data.
-    if cfg!(feature = "devshell-db") || !cfg!(all(debug_assertions, feature = "tauri-runtime")) {
-        "codeg.db"
-    } else {
+    // purpose. Plain debug desktop builds keep the isolated `codeg-dev.db`
+    // so dev migrations never touch release data.
+    if DEV_DATA && !cfg!(feature = "devshell-db") {
         "codeg-dev.db"
+    } else {
+        "codeg.db"
     }
 }
 
