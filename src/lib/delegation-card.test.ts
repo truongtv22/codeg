@@ -1220,6 +1220,7 @@ describe("code-mode continue_delegation", () => {
     expect(parseInput(raw)).toEqual({
       agentType: null,
       assistantId: null,
+      botUid: null,
       task: "follow up\nnext",
       workingDir: null,
     })

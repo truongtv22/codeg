@@ -2208,6 +2208,9 @@ export function MessageInput({
                 className
               )}
             >
+              {showActiveFlow && (
+                <span aria-hidden="true" className="codeg-composer-flow-ring" />
+              )}
               <ConversationContextBar
                 hasExtraContent={hasImageAttachments}
                 scrollEndTrigger={attachments.length}
