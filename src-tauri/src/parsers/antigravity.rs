@@ -5190,6 +5190,7 @@ mod tests {
         let parser = AntigravityParser {
             base_dir,
             legacy_dir: None,
+            extra_dirs: Vec::new(),
             fallback: Some(fallback),
         };
         assert_eq!(
