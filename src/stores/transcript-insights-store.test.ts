@@ -114,12 +114,12 @@ describe("mergeTranscriptInsights", () => {
 
   it("keeps the navigator while its running round is the same one", () => {
     const prev = insights({
-      nav: { running: { turnId: "u2", startedAt: 1000 } },
+      nav: { running: { turnId: "u2" } },
     })
     // A fresh object of the same round, as every batch hands over.
     const next = mergeTranscriptInsights(
       prev,
-      insights({ nav: { running: { turnId: "u2", startedAt: 1000 } } })
+      insights({ nav: { running: { turnId: "u2" } } })
     )
     expect(next).toBe(prev)
   })
@@ -143,7 +143,7 @@ describe("mergeTranscriptInsights", () => {
 
   it("moves the navigator once its round stops running", () => {
     const prev = insights({
-      nav: { running: { turnId: "u2", startedAt: 1000 } },
+      nav: { running: { turnId: "u2" } },
     })
     const next = mergeTranscriptInsights(
       prev,

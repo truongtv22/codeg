@@ -25,9 +25,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::acp::chat_authoring::{
     local_timezone, AutomationRow, AutomationsRead, AuthoringContext, AuthoringOutcome,
-    BoardTaskRow, CanvasReadOutcome, ChatAuthoringAccess, ChatAuthoringConfig,
-    ChatAuthoringRuntimeConfig, MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_IMAGE_TOTAL_BYTES,
-    NewAutomationSpec, NewWorkTaskSpec, WorkTasksRead,
+    BoardTaskRow, CanvasBoardPreviewRectRow, CanvasBoardRow, CanvasBoardSummaryRow, CanvasNodeRow,
+    CanvasReadOutcome, ChatAuthoringAccess, ChatAuthoringConfig, ChatAuthoringRuntimeConfig,
+    MAX_ATTACHMENT_IMAGE_BYTES, MAX_ATTACHMENT_IMAGE_TOTAL_BYTES, NewAutomationSpec,
+    NewWorkTaskSpec, WorkTasksRead,
 };
 use crate::acp::types::{attachment_marker, PromptInputBlock};
 use crate::app_error::AppCommandError;
@@ -39,6 +40,7 @@ use crate::db::service::{
 };
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
+use crate::models::canvas::CanvasNodeKind;
 use crate::models::{
     AutomationAction, AutomationConfig, AutomationDraft, CanvasBoardSummary, CanvasNode,
     FolderDetail, WorkTaskConfig, WorkTaskDraft,
@@ -682,7 +684,10 @@ impl ChatAuthoringAccess for DbChatAuthoring {
             // degrades to the empty list plus a note rather than an error arm.
             return match canvas_service::list_boards(&self.db.conn).await {
                 Ok(boards) => CanvasReadOutcome::Boards {
-                    boards: boards.into_iter().map(CanvasBoardSummary::from).collect(),
+                    boards: boards
+                        .into_iter()
+                        .map(|b| to_canvas_board_summary_row(CanvasBoardSummary::from(b)))
+                        .collect(),
                 },
                 Err(e) => CanvasReadOutcome::Unavailable {
                     note: format!("could not read the canvas boards: {e}"),
@@ -693,12 +698,82 @@ impl ChatAuthoringAccess for DbChatAuthoring {
             Ok((nodes, revision)) => CanvasReadOutcome::Nodes {
                 board_id,
                 revision,
-                nodes: nodes.into_iter().map(CanvasNode::from).collect(),
+                nodes: nodes
+                    .into_iter()
+                    .map(|n| to_canvas_node_row(CanvasNode::from(n)))
+                    .collect(),
             },
             Err(e) => CanvasReadOutcome::Unavailable {
                 note: format!("could not read canvas board {board_id}: {e}"),
             },
         }
+    }
+}
+
+fn canvas_node_kind_wire(kind: CanvasNodeKind) -> String {
+    match kind {
+        CanvasNodeKind::Folder => "folder",
+        CanvasNodeKind::Group => "group",
+        CanvasNodeKind::Agent => "agent",
+        CanvasNodeKind::Conversation => "conversation",
+        CanvasNodeKind::Custom => "custom",
+        CanvasNodeKind::Note => "note",
+        CanvasNodeKind::File => "file",
+        CanvasNodeKind::Terminal => "terminal",
+    }
+    .to_string()
+}
+
+fn to_canvas_board_summary_row(s: CanvasBoardSummary) -> CanvasBoardSummaryRow {
+    CanvasBoardSummaryRow {
+        board: CanvasBoardRow {
+            id: s.board.id,
+            name: s.board.name,
+            description: s.board.description,
+            color: s.board.color,
+            created_at: s.board.created_at,
+            updated_at: s.board.updated_at,
+        },
+        node_count: s.node_count,
+        terminal_count: s.terminal_count,
+        preview: s
+            .preview
+            .into_iter()
+            .map(|r| CanvasBoardPreviewRectRow {
+                kind: canvas_node_kind_wire(r.kind),
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                color: r.color,
+            })
+            .collect(),
+    }
+}
+
+fn to_canvas_node_row(n: CanvasNode) -> CanvasNodeRow {
+    CanvasNodeRow {
+        id: n.id,
+        board_id: n.board_id,
+        kind: canvas_node_kind_wire(n.kind),
+        folder_id: n.folder_id,
+        folder_group_id: n.folder_group_id,
+        agent_type: n.agent_type,
+        conversation_id: n.conversation_id,
+        member_ids: n.member_ids,
+        title: n.title,
+        content: n.content,
+        path: n.path,
+        color: n.color,
+        collapsed: n.collapsed,
+        grid_columns: n.grid_columns,
+        grid_rows: n.grid_rows,
+        x: n.x,
+        y: n.y,
+        width: n.width,
+        height: n.height,
+        created_at: n.created_at,
+        updated_at: n.updated_at,
     }
 }
 
