@@ -3,7 +3,8 @@
 /**
  * Inline card for the codeg-mcp *workbench* companion tools — `get_session_info`,
  * `task_progress`, `task_complete`, `create_automation`, `create_work_task`,
- * `resume_delegation` and, only as a fallback, `continue_delegation`.
+ * `resume_delegation`, `steer_delegation` and, only as a fallback,
+ * `continue_delegation`.
  *
  * One collapsed line framed around what the agent was actually doing ("读取会话
  * #2122", "进度：tests passing", "任务完成 · 成功"), with a status badge and an
@@ -30,6 +31,7 @@ import {
   ClipboardList,
   IterationCcw,
   RotateCcw,
+  Send,
   Signpost,
 } from "lucide-react"
 
@@ -74,6 +76,7 @@ export const CODEG_MCP_TOOL_ICONS: Record<
   create_work_task: ClipboardList,
   resume_delegation: RotateCcw,
   continue_delegation: IterationCcw,
+  steer_delegation: Send,
 }
 
 /** The panel's Markdown blocks: the report and the result share one look,
@@ -175,6 +178,10 @@ export function CodegMcpToolCard({
           ? t("continueDelegation", { task })
           : t("continueDelegationNoId")
       }
+      case "steer_delegation":
+        return model.detail
+          ? t("steerDelegation", { message: model.detail })
+          : t("steerDelegationNoMessage")
     }
   }, [t, tool, model])
 
@@ -189,10 +196,13 @@ export function CodegMcpToolCard({
   const sourceTaskId =
     tool === "continue_delegation" ? (model.sourceTaskId ?? "") : ""
   const attachments = model.attachments
-  // The progress message / completion summary, which the row cuts off at one
-  // line — the panel is where it can be read whole.
+  // The progress message / completion summary / message sent to a sub-agent,
+  // which the row cuts off at one line — the panel is where it can be read
+  // whole.
   const report =
-    tool === "task_progress" || tool === "task_complete"
+    tool === "task_progress" ||
+    tool === "task_complete" ||
+    tool === "steer_delegation"
       ? (model.detail ?? "")
       : ""
   const ack = model.ack
