@@ -9,10 +9,7 @@ use crate::commands::folders::{
 };
 use crate::models::{WorkTaskChangedFile, WorkTaskUncommittedFile};
 
-pub(crate) async fn run_git(
-    path: &str,
-    args: &[&str],
-) -> Result<std::process::Output, AppCommandError> {
+async fn run_git(path: &str, args: &[&str]) -> Result<std::process::Output, AppCommandError> {
     crate::process::tokio_command("git")
         .args(args)
         .current_dir(path)

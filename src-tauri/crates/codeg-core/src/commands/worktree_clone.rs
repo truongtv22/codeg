@@ -21,8 +21,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::git::run_git;
 use crate::app_error::AppCommandError;
+
+async fn run_git(path: &str, args: &[&str]) -> Result<std::process::Output, AppCommandError> {
+    crate::process::tokio_command("git")
+        .args(args)
+        .current_dir(path)
+        .output()
+        .await
+        .map_err(AppCommandError::io)
+}
 
 /// Entry parsed from `git ls-tree -r -z`: an octal mode and its repo-relative
 /// path. Gitlink entries (submodules, mode 160000) are dropped — the plain

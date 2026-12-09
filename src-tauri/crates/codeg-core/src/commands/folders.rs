@@ -2204,10 +2204,10 @@ pub async fn git_worktree_add(
     // APFS clone-first: populate the new checkout with clonefile(2) clones of
     // this checkout's tracked files instead of letting git copy every blob to
     // disk, so parallel task worktrees share one checkout's extents (see
-    // work_task::worktree_clone). Anything the clone path cannot guarantee
+    // commands::worktree_clone). Anything the clone path cannot guarantee
     // falls back to the plain `git worktree add` below.
     #[cfg(target_os = "macos")]
-    if crate::work_task::worktree_clone::try_add_cloned(
+    if crate::commands::worktree_clone::try_add_cloned(
         &path,
         &branch_name,
         &worktree_path,
