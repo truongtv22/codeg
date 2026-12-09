@@ -10,3 +10,5 @@ pub mod notification;
 pub mod system_settings_store;
 pub mod token_usage;
 pub mod worktree_convergence;
+#[cfg(target_os = "macos")]
+pub mod worktree_clone;

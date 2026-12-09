@@ -7,7 +7,7 @@ pub mod compact;
 pub mod engine;
 pub mod git;
 #[cfg(target_os = "macos")]
-pub mod worktree_clone;
+pub use codeg_core::commands::worktree_clone;
 pub mod handoff_replay;
 pub mod pa_hooks;
 pub mod pr_text;
