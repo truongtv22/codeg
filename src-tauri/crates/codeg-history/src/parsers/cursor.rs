@@ -990,6 +990,8 @@ fn build_turns(
                 user_blocks.extend(decode_user_images(conn, &msg));
                 if !user_blocks.is_empty() {
                     turns.push(MessageTurn {
+                        send_id: None,
+                        extension_appended: Vec::new(),
                         id: String::new(),
                         role: TurnRole::User,
                         blocks: user_blocks,
@@ -1007,6 +1009,8 @@ fn build_turns(
                     store_clocked.insert(turns.len());
                 }
                 turns.push(MessageTurn {
+                    send_id: None,
+                    extension_appended: Vec::new(),
                     id: String::new(),
                     role: TurnRole::Assistant,
                     blocks,
@@ -1040,6 +1044,8 @@ fn build_turns(
                 continue;
             }
             turns.push(MessageTurn {
+                send_id: None,
+                extension_appended: Vec::new(),
                 id: String::new(),
                 role: TurnRole::User,
                 blocks: vec![ContentBlock::Text {
@@ -1063,6 +1069,8 @@ fn build_turns(
                 store_clocked.insert(turns.len());
             }
             turns.push(MessageTurn {
+                send_id: None,
+                extension_appended: Vec::new(),
                 id: String::new(),
                 role: TurnRole::Assistant,
                 blocks: vec![
@@ -1374,7 +1382,7 @@ fn decode_step(
 
 /// `agent.v1.ToolCall` oneof field number → tool name, for every variant the
 /// 2026.11.05-86047df CLI models (2026.11.11-b912975 through
-/// 2026.12.04-3564be9 declare the same), plus the ones earlier builds stored and later ones
+/// 2026.12.14-b001b4d declare the same), plus the ones earlier builds stored and later ones
 /// dropped (`update_pr_code_tour` = 50, which the 2026.07.16 CLI modeled, and
 /// the `pi_*` tools 61–67, which 2026.10.22-27dcf5f removed), so older
 /// transcripts keep their cards. Undecoded variants still render a named
@@ -3913,7 +3921,7 @@ mod tests {
 
     /// The tool variants of `agent.v1.ToolCall` as the 2026.11.05-86047df CLI
     /// declares it (read off its bundled descriptor; 2026.11.11-b912975's
-    /// through 2026.12.04-3564be9's are the same). Fields 54, 57, 59 and 60 of that
+    /// through 2026.12.14-b001b4d's are the same). Fields 54, 57, 59 and 60 of that
     /// message are not tools.
     const CLI_86047DF_TOOL_FIELDS: &[u32] = &[
         1, 3, 4, 5, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 28, 29, 30,

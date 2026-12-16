@@ -1578,6 +1578,12 @@ pub async fn get_folder_conversation_with_live_core(
         detail.in_flight_user_turn_id =
             apply_in_flight_message_id(&mut detail.turns, &pending, started_at);
     }
+    // A user turn keeps the send id its frame names only when the
+    // conversation holds that extension rewrite and its text still matches
+    // (no stored rewrite, no "view original" marker). Reads nothing when no
+    // turn carries one.
+    crate::acp::prompt_admission::pair_prompt_rewrites(conn, conversation_id, &mut detail.turns)
+        .await;
     if let Some(req) = window {
         apply_turn_window(&mut detail, req);
     }
@@ -1596,7 +1602,9 @@ pub async fn get_folder_conversation_turns_core(
 ) -> Result<ConversationTurnsPage, AppCommandError> {
     use crate::commands::turn_window;
     let (detail, _parsed_title) = get_folder_conversation_core(conn, conversation_id).await?;
-    let turns = detail.turns;
+    let mut turns = detail.turns;
+    // Same pairing as the detail fetch, so a page shows the same markers.
+    crate::acp::prompt_admission::pair_prompt_rewrites(conn, conversation_id, &mut turns).await;
     let (start, end) = turn_window::resolve_page_bounds(&turns, before_index, limit);
     let meta = turn_window::window_meta(&turns, start);
     let seam = turn_window::window_meta(&turns, before_index.min(turns.len()));
@@ -1800,6 +1808,13 @@ async fn notify_conversation_title_updates(
 /// Emit a `conversation://changed` Deleted for `conversation_id` so every
 /// client removes the row. No re-fetch: the row is already soft-deleted.
 pub(crate) fn emit_conversation_deleted(emitter: &EventEmitter, conversation_id: i32) {
+    codeg_extension::events::emit_backend_event(
+        codeg_extension::events::BackendEvent::ConversationChanged {
+            conversation_id,
+            change: codeg_extension::events::ConversationChangeKind::Deleted,
+            status: None,
+        },
+    );
     emit_event(
         emitter,
         CONVERSATION_CHANGED_EVENT,
@@ -1890,16 +1905,29 @@ pub async fn create_ask_conversation_core(
         Some(folder) => detect_git_branch(&folder.path).await,
         None => None,
     };
-    let model = conversation_service::create_ask(
-        conn,
-        parent_conversation_id,
-        folder_id,
+    // Extensions' `conversation.create.before` (plan §7.6): an ask is a
+    // conversation of its own (no parent shown, as in `conversation.created`).
+    // No lock is held here; the title as given while extensions are off.
+    // Asked before anything is placed; read right before the insert (after
+    // the parent and folder checks), the guard held until it is done.
+    let ext_title = codeg_core::commands::ext_workspace::new_conversation_title(
         agent_type,
-        title,
-        git_branch,
+        Some(folder_id),
+        title.as_deref(),
+        Some(codeg_extension::hooks::Origin::User),
     )
-    .await
-    .map_err(AppCommandError::from)?;
+    .await;
+    let placement = conversation_service::prepare_ask(conn, parent_conversation_id, folder_id)
+        .await
+        .map_err(AppCommandError::from)?;
+    let title = codeg_core::commands::ext_workspace::title_to_write(ext_title.as_ref(), title);
+    let model = conversation_service::insert_ask(conn, placement, agent_type, title, git_branch)
+        .await
+        .map_err(AppCommandError::from)?;
+    drop(ext_title);
+    // A new conversation for extensions too: an ask is opened by the user,
+    // from a selection in a conversation they are looking at.
+    emit_conversation_created(model.id, Some(codeg_extension::hooks::Origin::User));
     emit_conversation_upsert(emitter, conn, model.id).await;
     if let Some(parent_id) = model.parent_id {
         emit_conversation_upsert(emitter, conn, parent_id).await;
@@ -2024,167 +2052,6 @@ pub async fn detach_ask_conversation(
 #[serde(rename_all = "camelCase")]
 pub struct CreateChatDirResult {
     pub path: String,
-}
-
-/// How long a scratch dir must have sat untouched before the GC may reclaim it.
-/// Spares a directory that an in-flight chat draft in another window just minted
-/// (it has no conversation row yet, so it would otherwise look orphaned).
-const CHAT_SCRATCH_STALE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
-/// Layout-invariant key for a chat scratch dir: its trailing `(<date>, <uuid>)`
-/// path components. The GC matches live dirs by this tail rather than the full
-/// path string, so a different *spelling* of the same data_dir (e.g. a symlinked
-/// vs canonical `CODEG_DATA_DIR` naming the same storage) still matches — a live
-/// dir must never be misclassified as an orphan and deleted. `<uuid>` is a v4
-/// UUID (globally unique), so the tail is collision-free in practice. Returns
-/// `None` if the path lacks a leaf or parent component.
-fn chat_dir_key(path: &std::path::Path) -> Option<(String, String)> {
-    let uuid = path.file_name()?.to_string_lossy().to_string();
-    let date = path.parent()?.file_name()?.to_string_lossy().to_string();
-    Some((date, uuid))
-}
-
-/// Reclaim orphaned chat scratch directories under
-/// `<data_dir>/chat-sessions/<date>/<uuid>/`. A chat draft eagerly mints a
-/// scratch dir (see [`create_chat_dir_core`]) the moment "no-folder mode" is
-/// picked, *before* any DB row exists; quitting before the first send — or
-/// deleting a chat conversation, which intentionally leaves the dir on disk —
-/// orphans it forever. This startup sweep removes the leak.
-///
-/// A `<uuid>` dir is reclaimed iff it is NOT bound to a live chat folder, is NOT
-/// the `origin_cwd` of a live conversation (a chat moved into a project), AND it
-/// is older than [`CHAT_SCRATCH_STALE`]. "Live" excludes both pre-send drafts
-/// (no row) and post-delete dirs (soft-deleted row), so both are reclaimed while
-/// bound chats are spared. Returns the number of `<uuid>` dirs removed. Never
-/// fatal: every filesystem error is logged and skipped.
-pub async fn gc_orphan_chat_dirs_core(
-    conn: &sea_orm::DatabaseConnection,
-    data_dir: &std::path::Path,
-) -> Result<usize, AppCommandError> {
-    gc_orphan_chat_dirs_core_with_threshold(conn, data_dir, CHAT_SCRATCH_STALE).await
-}
-
-/// [`gc_orphan_chat_dirs_core`] with the staleness threshold injected, for tests.
-/// A zero `stale` forces every dir to count as stale (deterministic, independent
-/// of clock/mtime resolution); the production entry point always passes
-/// [`CHAT_SCRATCH_STALE`].
-pub(crate) async fn gc_orphan_chat_dirs_core_with_threshold(
-    conn: &sea_orm::DatabaseConnection,
-    data_dir: &std::path::Path,
-    stale: std::time::Duration,
-) -> Result<usize, AppCommandError> {
-    let root = data_dir.join("chat-sessions");
-    if !root.is_dir() {
-        return Ok(0);
-    }
-
-    // Dirs bound to a live chat conversation, keyed by their layout-invariant
-    // `(<date>, <uuid>)` tail (see `chat_dir_key`) rather than the full path
-    // string. This survives a data_dir spelled differently across runs (e.g. a
-    // symlinked vs canonical `CODEG_DATA_DIR` pointing at the same storage),
-    // which a full-string compare would miss — misclassifying the live dir as an
-    // orphan and deleting it. We deliberately do NOT canonicalize (it fails on
-    // missing paths and could itself alias two distinct dirs); keying by the tail
-    // makes the worst case a missed deletion (a leak), never data loss.
-    //
-    // Also kept: every dir a live conversation remembers as its `origin_cwd`. A
-    // chat conversation moved into a project leaves its hidden folder behind
-    // (retired), but its session — and whatever the agent wrote while it was a
-    // chat — is still in that scratch dir; it goes when the conversation does.
-    // Same tail matching, so an unrelated `origin_cwd` (a removed worktree) can
-    // only ever cause a missed deletion.
-    let mut live: HashSet<(String, String)> = folder_service::list_live_chat_folder_paths(conn)
-        .await
-        .map_err(AppCommandError::from)?
-        .iter()
-        .filter_map(|p| chat_dir_key(std::path::Path::new(p)))
-        .collect();
-    live.extend(
-        conversation_service::list_live_origin_cwds(conn)
-            .await
-            .map_err(AppCommandError::from)?
-            .iter()
-            .filter_map(|p| chat_dir_key(std::path::Path::new(p))),
-    );
-
-    let now = std::time::SystemTime::now();
-    let mut removed = 0usize;
-
-    let date_dirs = match std::fs::read_dir(&root) {
-        Ok(rd) => rd,
-        Err(err) => {
-            tracing::error!(
-                "[conversations] chat-dir GC: read {} failed: {err}",
-                root.display()
-            );
-            return Ok(0);
-        }
-    };
-
-    for date_entry in date_dirs.filter_map(Result::ok) {
-        let date_path = date_entry.path();
-        if !date_path.is_dir() {
-            continue;
-        }
-        let date_key = match date_path.file_name() {
-            Some(name) => name.to_string_lossy().to_string(),
-            None => continue,
-        };
-        let uuid_dirs = match std::fs::read_dir(&date_path) {
-            Ok(rd) => rd,
-            Err(err) => {
-                tracing::error!(
-                    "[conversations] chat-dir GC: read {} failed: {err}",
-                    date_path.display()
-                );
-                continue;
-            }
-        };
-        for uuid_entry in uuid_dirs.filter_map(Result::ok) {
-            let uuid_path = uuid_entry.path();
-            if !uuid_path.is_dir() {
-                continue;
-            }
-            // Match by the layout-invariant `(<date>, <uuid>)` tail, not the full
-            // path — see the `live` set above.
-            let uuid_key = uuid_entry.file_name().to_string_lossy().to_string();
-            if live.contains(&(date_key.clone(), uuid_key)) {
-                continue;
-            }
-            // Owned by another DB sharing this tree (a debug build's
-            // `codeg-dev.db` while we run on `codeg.db`, or the reverse)? Its
-            // live-folder set is invisible to us — skip before even statting.
-            if !chat_dir_owned_by_this_db(&uuid_path) {
-                continue;
-            }
-            // Old enough to reclaim? Unknown age (mtime unreadable / in the
-            // future) → treat as fresh and spare it (a GC should leak before it
-            // deletes something possibly in use). A zero threshold short-circuits
-            // to "always stale" so tests don't race the filesystem clock.
-            let stale_enough = stale.is_zero()
-                || uuid_path
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|m| now.duration_since(m).ok())
-                    .is_some_and(|age| age >= stale);
-            if !stale_enough {
-                continue;
-            }
-            match std::fs::remove_dir_all(&uuid_path) {
-                Ok(()) => removed += 1,
-                Err(err) => tracing::error!(
-                    "[conversations] chat-dir GC: remove {} failed: {err}",
-                    uuid_path.display()
-                ),
-            }
-        }
-        // Best-effort: drop the date bucket if it is now empty (`remove_dir` only
-        // succeeds on an empty dir, so this never touches a bucket with survivors).
-        let _ = std::fs::remove_dir(&date_path);
-    }
-
-    Ok(removed)
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -2339,9 +2206,8 @@ pub async fn delete_conversation_core(
 /// scope. Only once it backs no remaining conversation — a fork of the chat
 /// leaves a sibling in the same folder. Folders that are not chat folders are
 /// left alone. The per-conversation scratch dir on disk is intentionally left
-/// in place (symmetric with conversation soft-delete keeping session files);
-/// the startup GC reclaims it once nothing references it — see
-/// [`gc_orphan_chat_dirs_core`]. Best effort: failures are logged, never
+/// in place (symmetric with conversation soft-delete keeping session files).
+/// Best effort: failures are logged, never
 /// propagated. `folder_id` must be captured BEFORE the conversation leaves it.
 pub async fn retire_chat_folder_if_unused(conn: &sea_orm::DatabaseConnection, folder_id: i32) {
     match folder_service::get_folder_by_id(conn, folder_id).await {
@@ -2740,6 +2606,8 @@ mod tests {
 
     fn user_text_turn(id: &str, text: &str, ts: chrono::DateTime<chrono::Utc>) -> MessageTurn {
         MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
             id: id.into(),
             role: TurnRole::User,
             blocks: vec![ContentBlock::Text { text: text.into() }],
@@ -2759,6 +2627,8 @@ mod tests {
         completed: bool,
     ) -> MessageTurn {
         MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
             id: id.into(),
             role: TurnRole::Assistant,
             blocks: vec![ContentBlock::Text { text: text.into() }],
@@ -3047,6 +2917,8 @@ mod tests {
     #[test]
     fn stamps_image_user_turn_only_on_exact_match() {
         let image_turn = |id: &str, data: &str| MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
             id: id.into(),
             role: TurnRole::User,
             blocks: vec![ContentBlock::Image {
@@ -3292,142 +3164,6 @@ mod tests {
         );
     }
 
-    // ── Orphan chat scratch-dir GC ────────────────────────────────────────────
-    // The GC walks the real `chat-sessions` tree under a tempdir; the in-memory
-    // DB only supplies the live-chat-folder path set (matching the chat tests
-    // above). `Duration::ZERO` forces "always stale" so removal is deterministic.
-
-    #[tokio::test]
-    async fn gc_removes_pre_send_orphan_scratch_dir() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        // Eager pre-send dir: minted, but never bound to a conversation/folder.
-        let orphan = create_chat_dir_core(data_dir.path()).expect("prepare dir");
-        assert!(std::path::Path::new(&orphan).is_dir());
-
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(removed, 1, "the unbound pre-send dir is reclaimed");
-        assert!(
-            !std::path::Path::new(&orphan).exists(),
-            "orphan scratch dir removed"
-        );
-        // Emptied date bucket is cleaned up too.
-        let date_dir = std::path::Path::new(&orphan).parent().expect("date dir");
-        assert!(!date_dir.exists(), "emptied date bucket removed");
-    }
-
-    #[tokio::test]
-    async fn gc_spares_live_chat_dir() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let res =
-            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
-                .await
-                .expect("create");
-
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(removed, 0, "a dir bound to a live chat folder is spared");
-        assert!(
-            std::path::Path::new(&res.folder.path).is_dir(),
-            "live chat dir retained"
-        );
-    }
-
-    #[tokio::test]
-    async fn gc_reclaims_soft_deleted_chat_dir() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let res =
-            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
-                .await
-                .expect("create");
-        delete_conversation_core(&db.conn, res.conversation_id)
-            .await
-            .expect("delete conversation");
-        retire_chat_folder_if_unused(&db.conn, res.folder_id).await;
-        // Cleanup soft-deletes the folder row but intentionally leaves the dir.
-        assert!(std::path::Path::new(&res.folder.path).is_dir());
-
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(removed, 1, "the soft-deleted (not live) dir is reclaimed");
-        assert!(
-            !std::path::Path::new(&res.folder.path).exists(),
-            "post-delete scratch dir removed"
-        );
-    }
-
-    #[tokio::test]
-    async fn gc_spares_fresh_dir_below_threshold() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let fresh = create_chat_dir_core(data_dir.path()).expect("prepare dir");
-
-        // A 10-minute threshold spares a dir an in-flight draft just minted.
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::from_secs(600),
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(removed, 0, "a fresh dir below the staleness threshold is spared");
-        assert!(
-            std::path::Path::new(&fresh).is_dir(),
-            "fresh dir retained (anti-race)"
-        );
-    }
-
-    #[tokio::test]
-    async fn gc_spares_dir_owned_by_another_db_and_unmarked_legacy_dir() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let root = data_dir.path().join("chat-sessions").join("2026-10-05");
-        std::fs::create_dir_all(&root).expect("date bucket");
-
-        // A dir another build's DB owns (debug `codeg-dev.db` sharing the
-        // production tree while this GC runs on `codeg.db`, or vice versa),
-        // and a legacy dir minted before ownership markers existed.
-        let foreign = root.join("foreigndb0000000000000000000000");
-        std::fs::create_dir_all(&foreign).expect("foreign dir");
-        std::fs::write(foreign.join(CHAT_DIR_DB_MARKER), "other.db").expect("marker");
-        let legacy = root.join("legacymark0000000000000000000000");
-        std::fs::create_dir_all(&legacy).expect("legacy dir");
-
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(removed, 0, "neither a foreign-owned nor an unmarked dir is reclaimed");
-        assert!(foreign.is_dir(), "dir owned by another DB spared");
-        assert!(legacy.is_dir(), "unmarked legacy dir spared");
-    }
-
     #[test]
     fn ensure_chat_scratch_cwd_recreates_only_chat_shaped_paths() {
         let data_dir = tempfile::tempdir().expect("tempdir");
@@ -3449,97 +3185,6 @@ mod tests {
         assert!(
             !missing_project.exists(),
             "a non-chat-shaped missing cwd is left alone"
-        );
-    }
-
-    #[tokio::test]
-    async fn gc_missing_root_is_noop() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        // No `chat-sessions` dir exists at all.
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(removed, 0, "absent chat-sessions root is a no-op");
-    }
-
-    #[tokio::test]
-    async fn gc_removes_orphan_but_spares_live_dir_in_same_bucket() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        // A live chat conversation — its scratch path is recorded in the DB via
-        // the real create path (`add_chat_folder`), the exact string the GC
-        // compares against ...
-        let live =
-            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
-                .await
-                .expect("create live");
-        // ... alongside an unbound orphan dir in the same `chat-sessions` tree
-        // (same day → same date bucket).
-        let orphan = create_chat_dir_core(data_dir.path()).expect("orphan dir");
-        assert_ne!(live.folder.path, orphan);
-
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        // The predicate discriminates by exact stored path: only the orphan goes.
-        assert_eq!(removed, 1, "only the orphan is reclaimed");
-        assert!(
-            std::path::Path::new(&live.folder.path).is_dir(),
-            "the live chat dir is spared even with an orphan beside it"
-        );
-        assert!(
-            !std::path::Path::new(&orphan).exists(),
-            "the orphan is removed"
-        );
-    }
-
-    // A live dir must survive even when this GC run's data_dir is a different
-    // *spelling* (here a symlink) of the storage that created it — full-path
-    // matching would misclassify it as an orphan and delete it (data loss). The
-    // layout-invariant `(<date>, <uuid>)` keying is what prevents that.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn gc_spares_live_dir_under_aliased_data_dir() {
-        use std::os::unix::fs::symlink;
-        let db = fresh_in_memory_db().await;
-        let real = tempfile::tempdir().expect("tempdir");
-        // DB records the live path under the REAL data_dir spelling.
-        let live =
-            create_chat_conversation_core(&db.conn, real.path(), AgentType::Codex, None, None)
-                .await
-                .expect("create live");
-        // A second spelling of the same storage: a symlink pointing at it.
-        let link_parent = tempfile::tempdir().expect("link parent");
-        let link = link_parent.path().join("data-link");
-        symlink(real.path(), &link).expect("symlink");
-
-        // GC runs under the symlinked spelling; the live dir must still be spared.
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            &link,
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(
-            removed, 0,
-            "live dir spared despite an aliased data_dir spelling"
-        );
-        assert!(
-            std::path::Path::new(&live.folder.path).is_dir(),
-            "live chat dir retained under data_dir aliasing"
         );
     }
 
@@ -5199,6 +4844,127 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing changed, nothing broadcast");
     }
 
+    /// An ask is a new conversation the user opened: extensions hear of it.
+    #[tokio::test]
+    async fn ask_conversation_is_announced_to_extensions_as_the_users() {
+        use codeg_extension::events::{capture, BackendEvent};
+        let db = fresh_in_memory_db().await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-ask-announced").await;
+        let main = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("main");
+        let (_broadcaster, emitter) = sync_test_emitter();
+        let (recorder, _guard) = capture::record();
+        let created = create_ask_conversation_core(
+            &emitter,
+            &db.conn,
+            main,
+            folder_id,
+            AgentType::ClaudeCode,
+            Some("why?".into()),
+        )
+        .await
+        .expect("ask");
+        // Beside the `conversation.changed` of the row and of its main one.
+        let created_events: Vec<BackendEvent> = recorder
+            .take()
+            .into_iter()
+            .filter(|event| matches!(event, BackendEvent::ConversationCreated { .. }))
+            .collect();
+        assert_eq!(
+            created_events,
+            vec![BackendEvent::ConversationCreated {
+                conversation_id: created.conversation_id,
+                origin: Some(codeg_extension::hooks::Origin::User),
+            }]
+        );
+    }
+
+    /// An ask runs extensions' `conversation.create.before` (user 12-08),
+    /// asked as a conversation of its own (no parent, as
+    /// `conversation.created` shows it); with the hook off nothing is asked.
+    #[tokio::test]
+    async fn title_hook_renames_an_ask_conversation() {
+        use codeg_extension::hooks::workspace::{
+            ConversationCreateHookResult, ConversationCreateInput, WorkspaceHookBridge,
+        };
+        use codeg_extension::testing::{FakeWorkspaceHooks, WorkspaceHookCall};
+        let db = fresh_in_memory_db().await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-e2efix4-ask-title").await;
+        let main = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("main");
+        let (_broadcaster, emitter) = sync_test_emitter();
+        let hooks = FakeWorkspaceHooks::new();
+        hooks.on_conversation_create(ConversationCreateHookResult {
+            title: Some("Ask: why?".to_owned()),
+            ..Default::default()
+        });
+        let _routed = codeg_core::commands::ext_workspace::route_titles_through(
+            std::sync::Arc::new(WorkspaceHookBridge {
+                hooks: hooks.clone(),
+                gate: std::sync::Arc::new(codeg_extension::gate::RevocationGate::new()),
+            }),
+        );
+        async fn title_of(conn: &sea_orm::DatabaseConnection, id: i32) -> Option<String> {
+            use sea_orm::EntityTrait;
+            crate::db::entities::conversation::Entity::find_by_id(id)
+                .one(conn)
+                .await
+                .expect("read the row")
+                .expect("the row")
+                .title
+        }
+
+        let created = create_ask_conversation_core(
+            &emitter,
+            &db.conn,
+            main,
+            folder_id,
+            AgentType::ClaudeCode,
+            Some("why?".into()),
+        )
+        .await
+        .expect("ask");
+        assert_eq!(
+            title_of(&db.conn, created.conversation_id).await.as_deref(),
+            Some("Ask: why?")
+        );
+        assert_eq!(created.parent_conversation_id, main);
+        assert_eq!(
+            hooks.calls(),
+            vec![WorkspaceHookCall::ConversationCreate(
+                ConversationCreateInput {
+                    agent: "claude_code".to_owned(),
+                    folder_id: Some(folder_id.to_string()),
+                    kind: codeg_extension::hooks::ConversationCreateKind::Regular,
+                    parent_conversation_id: None,
+                    title: Some("why?".to_owned()),
+                    // CCR(E2Efix6-1): as its `conversation.created` says.
+                    origin: Some(codeg_extension::hooks::Origin::User),
+                }
+            )]
+        );
+
+        // Switched off: not asked, the ask keeps its own title.
+        hooks.set_enabled(false);
+        let plain = create_ask_conversation_core(
+            &emitter,
+            &db.conn,
+            main,
+            folder_id,
+            AgentType::ClaudeCode,
+            Some("how?".into()),
+        )
+        .await
+        .expect("ask");
+        assert_eq!(
+            title_of(&db.conn, plain.conversation_id).await.as_deref(),
+            Some("how?")
+        );
+        assert_eq!(hooks.calls().len(), 1, "not asked while off");
+    }
+
     #[tokio::test]
     async fn deleting_a_main_conversation_leaves_its_asks_as_they_are() {
         let db = fresh_in_memory_db().await;
@@ -6731,10 +6497,9 @@ mod tests {
 
     /// A chat conversation moved into a project leaves the Chat section (its
     /// kind), retires its hidden folder, and keeps its scratch dir — where its
-    /// session and the files the agent wrote are — until the conversation is
-    /// deleted.
+    /// session and the files the agent wrote are.
     #[tokio::test]
-    async fn move_chat_into_project_keeps_its_scratch_dir_until_deleted() {
+    async fn move_chat_into_project_keeps_its_scratch_dir() {
         let db = fresh_in_memory_db().await;
         let mgr = ConnectionManager::new();
         let data_dir = tempfile::tempdir().expect("tempdir");
@@ -6770,27 +6535,10 @@ mod tests {
         assert_eq!(upsert.payload["summary"]["kind"], "regular");
         assert_eq!(upsert.payload["summary"]["folder_id"], to);
 
-        let gc = |db: &AppDatabase| {
-            let conn = db.conn.clone();
-            let dir = data_dir.path().to_path_buf();
-            async move {
-                gc_orphan_chat_dirs_core_with_threshold(&conn, &dir, std::time::Duration::ZERO)
-                    .await
-                    .expect("gc")
-            }
-        };
-        assert_eq!(gc(&db).await, 0, "a moved chat's scratch dir is kept");
-        assert!(std::path::Path::new(&chat.folder.path).is_dir());
-
-        delete_conversation_core(&db.conn, chat.conversation_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            gc(&db).await,
-            1,
-            "and reclaimed once the conversation is gone"
+        assert!(
+            std::path::Path::new(&chat.folder.path).is_dir(),
+            "a moved chat's scratch dir is kept"
         );
-        assert!(!std::path::Path::new(&chat.folder.path).exists());
     }
 
     /// The hidden chat folder is only retired once nothing uses it: a fork of
