@@ -45,6 +45,21 @@ pub enum AcpError {
     /// a sanity bound keeps a single pathological note from bloating them.
     #[error("invalid feedback: {0}")]
     InvalidFeedback(String),
+    /// An extension's `prompt.before` hook refused a prompt or note (plan
+    /// §7.3), before anything changed. The UI shells never return it — they
+    /// answer the refusal as `PromptSendOutcome::Denied` /
+    /// `FeedbackSubmitOutcome::Denied` — it is what those outcomes amount to
+    /// for an internal caller that only tells success from failure
+    /// (`PromptSendOutcome::into_result`, `FeedbackSubmitOutcome::into_item`).
+    /// Never produced while extensions are off.
+    #[error("prompt refused by an extension: {0}")]
+    PromptDenied(String),
+    /// A one-shot prompt admission handle (`acp::types::PromptHandle`) that
+    /// cannot be used: unknown, already used, expired, or minted for another
+    /// conversation. Nothing was sent. Only reachable by sending a handle,
+    /// which only an admission while extensions are on hands out.
+    #[error("prompt handle rejected: {0}")]
+    PromptHandleRejected(String),
     /// pi was asked to start in a folder that pi's own trust store already marks
     /// trusted, without anyone in codeg having confirmed that grant. Trusting a
     /// folder lets the repository execute its `.pi/extensions` at pi startup, and
@@ -97,6 +112,19 @@ pub enum AcpError {
     /// notification's detail under the localized headline.
     #[error("{0}")]
     AgentRuntimeOutdated(String),
+    /// cursor-agent (from 2026.12.14-b001b4d) refused to open a session in a
+    /// folder it does not trust: signed in, `session/new` and `session/load`
+    /// answer -32600 "Workspace Trust Required" with the folder in
+    /// `data.workspacePath` (see `acp::cursor_workspace_trust`). codeg does not
+    /// trust folders on the user's behalf, so the session stays closed until
+    /// the user trusts this one; the frontend offers that from the code.
+    ///
+    /// `path` is the folder Cursor named — the real path of the session's
+    /// folder. The Display text is stable, and the frontend reads the path
+    /// back from after its fixed prefix (both transports carry only the
+    /// message and the code).
+    #[error("Cursor workspace trust required: {path}")]
+    CursorWorkspaceTrustRequired { path: String },
     /// A prompt for a conversation the user moved to another folder arrived on
     /// a connection that was started in the folder it left. Sending it would
     /// run the turn in the old directory, so it is refused before any side
@@ -164,6 +192,8 @@ impl AcpError {
             Self::NoActiveTurn => Some("no_active_turn"),
             Self::FeedbackDisabled => Some("feedback_disabled"),
             Self::InvalidFeedback(_) => Some("invalid_feedback"),
+            Self::PromptDenied(_) => Some("prompt_denied"),
+            Self::PromptHandleRejected(_) => Some("prompt_handle_rejected"),
             Self::SpawnFailed(_) => Some("spawn_failed"),
             Self::DownloadFailed(_) => Some("download_failed"),
             Self::ConnectionNotFound(_) => Some("connection_not_found"),
@@ -171,6 +201,7 @@ impl AcpError {
             Self::AgentAuthRequired(_) => Some("agent_auth_required"),
             Self::AgentRuntimeOutdated(_) => Some("agent_runtime_outdated"),
             Self::SessionLoadFailed { .. } => Some("session_load_failed"),
+            Self::CursorWorkspaceTrustRequired { .. } => Some("cursor_workspace_trust_required"),
             Self::ConversationMoved { .. } => Some("conversation_moved"),
             Self::RewindRefused(_) => Some("rewind_refused"),
             Self::Protocol(_) => None,
@@ -255,6 +286,33 @@ mod tests {
         assert_eq!(payload(AcpError::agent_auth_required(raw)), raw);
         let raw = "cannot start MCP server /home/me/bin/codeg-mcp: permission denied";
         assert_eq!(payload(AcpError::mcp_rejected(raw)), raw);
+    }
+
+    #[test]
+    fn the_admission_errors_have_stable_codes_and_text() {
+        let denied = AcpError::PromptDenied("secrets in the prompt".into());
+        assert_eq!(denied.code(), Some("prompt_denied"));
+        assert_eq!(
+            denied.to_string(),
+            "prompt refused by an extension: secrets in the prompt"
+        );
+        let rejected = AcpError::PromptHandleRejected("already used".into());
+        assert_eq!(rejected.code(), Some("prompt_handle_rejected"));
+        assert_eq!(rejected.to_string(), "prompt handle rejected: already used");
+    }
+
+    #[test]
+    fn an_untrusted_cursor_folder_keeps_its_path_after_a_fixed_prefix() {
+        // The frontend strips exactly this prefix to get the folder back, so a
+        // path with spaces, colons or backslashes must come through verbatim.
+        for path in ["/Users/me/my proj", r"C:\Users\me\a: b"] {
+            let err = AcpError::CursorWorkspaceTrustRequired { path: path.into() };
+            assert_eq!(err.code(), Some("cursor_workspace_trust_required"));
+            assert_eq!(
+                err.to_string(),
+                format!("Cursor workspace trust required: {path}")
+            );
+        }
     }
 
     #[test]

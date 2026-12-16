@@ -509,6 +509,8 @@ pub fn project_turns(entries: &[TranscriptEntry]) -> Vec<MessageTurn> {
                 }
                 let blocks = prompt_blocks(&entry.p);
                 turns.push(MessageTurn {
+                    send_id: None,
+                    extension_appended: Vec::new(),
                     id: format!("acp-{seq}"),
                     role: TurnRole::User,
                     blocks,
@@ -616,6 +618,8 @@ fn flush(pending: &mut Option<PendingTurn>, turns: &mut Vec<MessageTurn>, seq: &
         return;
     }
     turns.push(MessageTurn {
+        send_id: None,
+        extension_appended: Vec::new(),
         id: format!("acp-{seq}"),
         role: TurnRole::Assistant,
         blocks: p.blocks,
@@ -753,6 +757,8 @@ fn apply_update(
                 }
                 _ => {
                     turns.push(MessageTurn {
+                        send_id: None,
+                        extension_appended: Vec::new(),
                         id: format!("acp-{seq}"),
                         role: TurnRole::User,
                         blocks: vec![block],

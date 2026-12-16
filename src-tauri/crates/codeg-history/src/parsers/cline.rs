@@ -558,6 +558,8 @@ impl ClineParser {
                     })
                 {
                     turns.push(MessageTurn {
+                        send_id: None,
+                        extension_appended: Vec::new(),
                         id: failure.id,
                         role: TurnRole::System,
                         blocks: failure.content,
@@ -591,6 +593,8 @@ impl ClineParser {
                         .and_then(|info| non_empty(info.id.clone()))
                         .or_else(|| manifest_model.clone());
                     turns.push(MessageTurn {
+                        send_id: None,
+                        extension_appended: Vec::new(),
                         id: next_turn_id(&mut turn_counter),
                         role: TurnRole::Assistant,
                         blocks,
@@ -606,6 +610,8 @@ impl ClineParser {
                     let parsed = parse_session_user_parts(&msg.content);
                     if !parsed.tool_results.is_empty() {
                         turns.push(MessageTurn {
+                            send_id: None,
+                            extension_appended: Vec::new(),
                             id: next_turn_id(&mut turn_counter),
                             role: TurnRole::System,
                             blocks: parsed.tool_results,
@@ -619,6 +625,8 @@ impl ClineParser {
                     }
                     if !parsed.user_blocks.is_empty() {
                         turns.push(MessageTurn {
+                            send_id: None,
+                            extension_appended: Vec::new(),
                             id: next_turn_id(&mut turn_counter),
                             role: TurnRole::User,
                             blocks: parsed.user_blocks,
@@ -1034,6 +1042,8 @@ impl ClineParser {
                     }
                     turn_counter += 1;
                     turns.push(MessageTurn {
+                        send_id: None,
+                        extension_appended: Vec::new(),
                         id: format!("{}-{}", conversation_id, turn_counter),
                         role: TurnRole::Assistant,
                         blocks,
@@ -1055,6 +1065,8 @@ impl ClineParser {
                     if !parsed.tool_results.is_empty() {
                         turn_counter += 1;
                         turns.push(MessageTurn {
+                            send_id: None,
+                            extension_appended: Vec::new(),
                             id: format!("{}-{}", conversation_id, turn_counter),
                             role: TurnRole::System,
                             blocks: parsed.tool_results,
@@ -1071,6 +1083,8 @@ impl ClineParser {
                     if !parsed.user_blocks.is_empty() {
                         turn_counter += 1;
                         turns.push(MessageTurn {
+                            send_id: None,
+                            extension_appended: Vec::new(),
                             id: format!("{}-{}", conversation_id, turn_counter),
                             role: TurnRole::User,
                             blocks: parsed.user_blocks,

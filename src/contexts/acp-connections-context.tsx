@@ -36,8 +36,9 @@ import {
 } from "@/lib/tool-call-lifecycle"
 import {
   acpConnect,
+  acpCursorTrustWorkspace,
   acpGetAgentStatus,
-  acpPrompt,
+  acpPromptOutcome,
   acpSetMode,
   acpSetConfigOption,
   acpSetComposerMode,
@@ -96,6 +97,7 @@ import type {
   SessionModeStateInfo,
   SessionUsageUpdateInfo,
   PromptCapabilitiesInfo,
+  PromptHandle,
   PromptInputBlock,
   RemoteControlInfo,
   ToolApprovalInfo,
@@ -130,6 +132,7 @@ import { presentSessionNotice, splitHeadline } from "@/lib/session-notices"
 import { presentPluginLoadFailures } from "@/lib/plugin-load-failures"
 import {
   acpErrorNotifiesDesktop,
+  cursorUntrustedFolder,
   isFailedTurnVerdict,
   isTurnFailureCode,
   rejectedPromptText,
@@ -137,6 +140,11 @@ import {
   type AcpErrorLevel,
 } from "@/lib/acp-error-presentation"
 import { dismissNotification, notify, type NotifyAction } from "@/lib/notify"
+import {
+  admittedOrThrow,
+  PermissionAnswerRefusedError,
+  promptSendArgs,
+} from "@/lib/extensions/acp-compat"
 import type { SnapshotPatch } from "@/lib/snapshot-denormalize"
 import {
   appendLiveToolRawOutput,
@@ -401,6 +409,13 @@ export interface ConnectionState {
    * 0.113.0). The backend keeps the same value for the snapshot.
    */
   remoteControl: RemoteControlInfo | null
+  /**
+   * The usage-limits report this session's own login draws on (its passive
+   * binding; an extension's `session.open.before` may have moved it off the
+   * configured account). Set by `usage_limits_report`, once per connection;
+   * absent or `null` while there is none. The composer's limits follow it.
+   */
+  usageReportId?: string | null
   liveMessage: LiveMessage | null
   pendingPermission: PendingPermission | null
   /** In-flight user prompt for the current turn — set from a `user_message`
@@ -972,6 +987,11 @@ type Action =
       type: "REMOTE_CONTROL"
       contextKey: string
       remoteControl: RemoteControlInfo | null
+    }
+  | {
+      type: "USAGE_LIMITS_REPORT"
+      contextKey: string
+      reportId: string
     }
   | {
       type: "EVENT_APPLIED"
@@ -2333,6 +2353,10 @@ function connectionsReducer(
         action.patch.supportsFork || current.supportsFork
       const mergedSupportsRewind =
         action.patch.supportsRewind || current.supportsRewind
+      // Fill-null like `modes`: set once per connection, by an event a
+      // refresh may have missed.
+      const mergedUsageReportId =
+        current.usageReportId ?? action.patch.usageReportId ?? null
       const mergedModes = current.modes ?? action.patch.modes
       const mergedConfigOptions =
         current.configOptions ?? action.patch.configOptions
@@ -2403,6 +2427,7 @@ function connectionsReducer(
           mergedSelectorsReady === current.selectorsReady &&
           mergedSupportsFork === current.supportsFork &&
           mergedSupportsRewind === current.supportsRewind &&
+          mergedUsageReportId === (current.usageReportId ?? null) &&
           mergedModes === current.modes &&
           mergedConfigOptions === current.configOptions &&
           mergedAvailableCommands === current.availableCommands &&
@@ -2424,6 +2449,7 @@ function connectionsReducer(
           selectorsReady: mergedSelectorsReady,
           supportsFork: mergedSupportsFork,
           supportsRewind: mergedSupportsRewind,
+          usageReportId: mergedUsageReportId,
           hasPrompted: mergedHasPrompted,
           sessionFailures: mergedSessionFailures,
           toolApprovals: mergedToolApprovals,
@@ -2487,6 +2513,7 @@ function connectionsReducer(
         composerModeId: action.patch.composerModeId,
         supportsFork: mergedSupportsFork,
         supportsRewind: mergedSupportsRewind,
+        usageReportId: mergedUsageReportId,
         hasPrompted: mergedHasPrompted,
         // Staleness is a current-state field (like status): apply the snapshot's
         // value on the fresh path. `configStaleDismissed` is client-local and
@@ -3635,6 +3662,14 @@ function connectionsReducer(
       return next
     }
 
+    case "USAGE_LIMITS_REPORT": {
+      const conn = state.get(action.contextKey)
+      if (!conn || conn.usageReportId === action.reportId) return state
+      const next = new Map(state)
+      next.set(action.contextKey, { ...conn, usageReportId: action.reportId })
+      return next
+    }
+
     case "REMOTE_CONTROL": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
@@ -3851,6 +3886,13 @@ export interface AcpActionsValue {
       conversationId?: number | null
       clientMessageId?: string | null
       rewind?: PromptRewindTarget | null
+      /** A held prompt (plan §7.3): the backend sends what it holds for this
+       *  handle; `blocks` are not sent. Never with `rewind`. */
+      promptHandle?: PromptHandle | null
+      /** Called right before the prompt goes to the backend (after the
+       *  selector changes it waits for): from then on a stop reaches its
+       *  admission. Not called when nothing is sent. */
+      onDispatch?: () => void
     }
   ): Promise<boolean>
   setMode(contextKey: string, modeId: string): Promise<void>
@@ -4223,6 +4265,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const vocabularyT = useTranslations("AgentVocabulary")
   const tChat = useTranslations("Folder.chat")
   const tFailure = useTranslations("Folder.chat.sessionFailure")
+  // Read through a ref by `respondPermission`, so its identity (and the
+  // actions bundle's) does not follow the translator's.
+  const tExtensions = useTranslations("extensions.F0")
+  const tExtensionsRef = useRef(tExtensions)
+  useEffect(() => {
+    tExtensionsRef.current = tExtensions
+  })
   const { activeFolder: folder } = useActiveFolder()
   const folderNameRef = useRef(folder?.name)
   useEffect(() => {
@@ -4383,6 +4432,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // at all, so the request as issued would reconnect into a FRESH session and
   // silently abandon the conversation's history.
   const lastConnectParamsRef = useRef(new Map<string, ConnectRequest>())
+  // How many `connect()` calls each contextKey has seen. A notification whose
+  // action reopens a session captures it, so a late click can tell the
+  // request it was raised for from one the surface made since (another
+  // folder, another agent) — `lastConnectParamsRef` alone holds only the
+  // latest.
+  const connectAttemptsRef = useRef(new Map<string, number>())
   // Keys whose disconnect was requested while connect was still in flight
   const abandonedKeysRef = useRef(new Set<string>())
   // Resolvers waiting for an in-flight connect() on a key to settle. Only a
@@ -4746,6 +4801,97 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     [t]
   )
 
+  /**
+   * The "Trust folder" of Cursor's trust refusal
+   * (`cursor_workspace_trust_required`): the user's explicit decision, and the
+   * only way codeg trusts a folder for Cursor — it writes the marker Cursor's
+   * own interactive prompt writes.
+   *
+   * Then the session is opened again, the way the connect failure's Retry does
+   * it, but only while the surface is still where the refusal left it: holding
+   * the refused connection, ended — or, once the backend has collected that
+   * connection (`connection_gone` removes the entry), still open with no
+   * connect made since the refused one. A surface that closed, or that has
+   * since moved on to another connection or request, must not be restarted
+   * by a late click.
+   * Otherwise the user is told to send their message again.
+   */
+  const trustCursorFolder = useCallback(
+    async ({
+      contextKey,
+      connectionId,
+      attempt,
+      refused,
+      refusalKey,
+      path,
+      agentLabel,
+    }: {
+      contextKey: string
+      /** The refused connection, when the surface held one. */
+      connectionId: string | undefined
+      /** The surface's `connect()` count when the refusal arrived. */
+      attempt: number | undefined
+      /**
+       * The refused connection's agent and folder. The count alone can be a
+       * newer request's — the surface may have switched agents while this one
+       * was still opening — so the request a reopen would make must also be
+       * for what was refused.
+       */
+      refused: { agentType: AgentType; workingDir: string | null } | undefined
+      /** The refusal's notification, taken down once the folder is trusted. */
+      refusalKey: string
+      path: string
+      agentLabel: string
+    }) => {
+      const key = `cursor-trust:${path}`
+      try {
+        await acpCursorTrustWorkspace(path)
+      } catch (err) {
+        notify({
+          level: "error",
+          key,
+          title: t("cursorTrust.failed", { path }),
+          description: err instanceof Error ? err.message : String(err),
+        })
+        return
+      }
+      dismissNotification(refusalKey)
+      // Whichever way the surface holds it, it must still be waiting on the
+      // refused request: nothing connecting, no connect since, and the
+      // request a reopen would make is for the refused agent and folder.
+      const remembered = lastConnectParamsRef.current.get(contextKey)
+      const sameRequest =
+        !connectingKeysRef.current.has(contextKey) &&
+        attempt !== undefined &&
+        connectAttemptsRef.current.get(contextKey) === attempt &&
+        refused !== undefined &&
+        remembered?.agentType === refused.agentType &&
+        (remembered.workingDir ?? null) === refused.workingDir
+      const conn = storeRef.current.connections.get(contextKey)
+      const reopen =
+        sameRequest &&
+        (conn
+          ? connectionId !== undefined &&
+            conn.connectionId === connectionId &&
+            (conn.status === "error" || conn.status === "disconnected")
+          : heldOpenKeys().has(contextKey))
+      notify({
+        level: "info",
+        key,
+        title: t("cursorTrust.trusted", { agent: agentLabel, path }),
+        description: reopen
+          ? t("cursorTrust.reconnecting", { agent: agentLabel })
+          : t("cursorTrust.sendAgain"),
+      })
+      if (reopen) {
+        void reconnectRef.current?.(contextKey).catch(() => {
+          // A failed reconnect publishes (and notifies) its own failure.
+        })
+      }
+    },
+    [heldOpenKeys, t]
+  )
+
   // ── Dispatch (replaces useReducer dispatch) ──
 
   /**
@@ -4775,6 +4921,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     (action: Action) => {
       const prev = storeRef.current.connections
       const next = connectionsReducer(prev, action)
+      if (next === prev) return // no change
+
+      if (action.type === "EVENT_APPLIED") {
+        // Internal seq-dedup cursor only (`useConnection` already ignores
+        // `lastAppliedSeq`): it cannot delete keys, touch attention, or change
+        // any rendered snapshot. Skip the prev-key scan, the attention walk
+        // and the per-token subscriber fan-out.
+        storeRef.current.connections = next
+        return
+      }
 
       // "No entry, no queue." A removed key must not leave deltas armed behind
       // it: they land up to `STREAM_FLUSH_MAX_MS` later, and context keys are
@@ -4802,7 +4958,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // deltas landed first call `flushStreamingQueue(key)` before removing —
       // `connect()`'s orphan rescue is the one that does, ahead of its rekey.
       if (
-        next !== prev &&
         action.type !== "STREAM_BATCH" &&
         action.type !== "BATCH_TOOL_CALL_UPDATES"
       ) {
@@ -4810,8 +4965,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           if (!next.has(key)) discardStreamingKey(key)
         }
       }
-
-      if (next === prev) return // no change
 
       storeRef.current.connections = next
 
@@ -5650,6 +5803,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           return t("backendErrors.agentRuntimeOutdated", {
             agent: agentLabel,
           })
+        // Cursor refused to open a session in a folder it does not trust.
+        // The folder rides in the backend's message, after a fixed prefix.
+        case "cursor_workspace_trust_required":
+          return t("backendErrors.cursorWorkspaceTrustRequired", {
+            agent: agentLabel,
+            path: cursorUntrustedFolder(message) ?? message,
+          })
         case "sdk_not_installed":
           return t("blocked.sdkMissing", { agent: agentLabel })
         case "platform_not_supported":
@@ -6389,6 +6549,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             supported: e.supported,
           })
           break
+        case "usage_limits_report":
+          flushStreamingQueue(contextKey)
+          dispatch({
+            type: "USAGE_LIMITS_REPORT",
+            contextKey,
+            reportId: e.report_id,
+          })
+          break
         case "rewind_supported":
           flushStreamingQueue(contextKey)
           dispatch({
@@ -6691,18 +6859,24 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           // error is raised just before this event), and "finished
           // responding" right behind it was only ever kept off screen by the
           // notifier's 400ms global gap; a cancelled turn is one the user
-          // stopped, from this window. The one failure with no `error` event
-          // is the adapters' disguised `end_turn` carrying a typed terminal
-          // failure (landed just before this event) — that turn failed too.
+          // stopped, from this window. The failures with no `error` event
+          // are the ones a typed terminal failure record (landed just before
+          // this event) reports instead: the adapters' disguised `end_turn`,
+          // and a prompt rejection carrying the record (codex-acp 2.14's
+          // -32003 spend / usage limit, which ends `rejected`; a rejection
+          // without one raised its `error`).
           {
+            const rejected = e.stop_reason === "rejected"
             const nc =
-              quiet || e.stop_reason !== "end_turn"
+              quiet || (e.stop_reason !== "end_turn" && !rejected)
                 ? null
                 : storeRef.current.connections.get(contextKey)
             if (nc) {
               const agentLabel = getAgentLabel(nc.agentType)
               const failure = latestActiveTerminalFailure(nc.sessionFailures)
-              if (failure) {
+              if (rejected && !failure) {
+                // Notified by its own `error` event.
+              } else if (failure) {
                 void notifyDesktop(
                   "error",
                   sessionNotification(contextKey, {
@@ -6851,16 +7025,52 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             break
           }
           const errorAgentType = nc?.agentType
+          // Cursor refused a folder it does not trust: the fix is trusting it,
+          // which only the user decides — the notification offers it, and says
+          // what trusting allows.
+          const untrustedFolder =
+            e.code === "cursor_workspace_trust_required"
+              ? cursorUntrustedFolder(e.message)
+              : null
+          // One per connection and code: the same refusal twice in a row, or
+          // a second surface on the connection, refreshes it instead.
+          const notificationKey = `acp-error:${connKey}:${e.code || e.message}`
+          const refusedAttempt = untrustedFolder
+            ? connectAttemptsRef.current.get(contextKey)
+            : undefined
           notify({
             level: route.level,
-            // One per connection and code: the same refusal twice in a row, or
-            // a second surface on the connection, refreshes it instead.
-            key: `acp-error:${connKey}:${e.code || e.message}`,
+            key: notificationKey,
             title: text,
-            description: reason,
+            description: untrustedFolder
+              ? t("backendErrors.cursorWorkspaceTrustRequiredDetail", {
+                  agent: agentLabel,
+                })
+              : reason,
             evidence,
-            actions:
-              route.opensAgentSettings && errorAgentType
+            actions: untrustedFolder
+              ? [
+                  {
+                    label: t("actions.trustFolder"),
+                    onClick: () => {
+                      void trustCursorFolder({
+                        contextKey,
+                        connectionId: nc?.connectionId,
+                        attempt: refusedAttempt,
+                        refused: nc
+                          ? {
+                              agentType: nc.agentType,
+                              workingDir: nc.workingDir,
+                            }
+                          : undefined,
+                        refusalKey: notificationKey,
+                        path: untrustedFolder,
+                        agentLabel,
+                      })
+                    },
+                  },
+                ]
+              : route.opensAgentSettings && errorAgentType
                 ? [
                     {
                       label: t("actions.openAgentsSettings"),
@@ -7036,6 +7246,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       t,
       tChat,
       tFailure,
+      trustCursorFolder,
     ]
   )
 
@@ -7922,6 +8133,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // throw: a connect that never produced a store entry is precisely when
       // `reconnect()` has nothing else to go on.
       lastConnectParamsRef.current.set(contextKey, request)
+      connectAttemptsRef.current.set(
+        contextKey,
+        (connectAttemptsRef.current.get(contextKey) ?? 0) + 1
+      )
       if (connectingKeysRef.current.has(contextKey)) {
         // Parked: the call in flight runs this next, unless a newer request
         // replaces it first. The surface is waiting on THIS request from now
@@ -8869,6 +9084,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         conversationId?: number | null
         clientMessageId?: string | null
         rewind?: PromptRewindTarget | null
+        promptHandle?: PromptHandle | null
+        onDispatch?: () => void
       }
     ) => {
       // Cut-off taken synchronously: only the setters already in flight.
@@ -8889,13 +9106,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
       lastActivityRef.current.set(contextKey, Date.now())
       try {
-        await acpPrompt(
-          conn.connectionId,
-          blocks,
-          opts?.folderId ?? null,
-          opts?.conversationId ?? null,
-          opts?.clientMessageId ?? null,
-          opts?.rewind ?? null
+        // `acpPrompt`'s contract (rejections included), plus the held prompt
+        // a rerouted send carries (`heldPromptOf`) and a handle to send.
+        const send = promptSendArgs(blocks, opts)
+        opts?.onDispatch?.()
+        admittedOrThrow(
+          await acpPromptOutcome(conn.connectionId, send.blocks, send.options)
         )
       } catch (e) {
         // Same reasoning as `cancel`: the backend disowning this id proves the
@@ -9075,10 +9291,22 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
       try {
         lastActivityRef.current.set(contextKey, Date.now())
+        // Resolves when the card may go: the answer took effect, or the
+        // request is already gone (answered elsewhere, withdrawn, ended).
         await acpRespondPermission(conn.connectionId, requestId, optionId)
         dispatch({ type: "PERMISSION_CLEARED", contextKey, requestId })
       } catch (e) {
         console.error("[AcpConnections] respondPermission failed:", e)
+        if (e instanceof PermissionAnswerRefusedError) {
+          // The request is still open: the card stays, and the user learns
+          // why the answer did not take.
+          notify({
+            level: "warning",
+            key: `permission-refused:${contextKey}:${requestId}`,
+            title: tExtensionsRef.current("permission.answerRefused"),
+            description: e.reason,
+          })
+        }
         throw e
       }
     },

@@ -784,6 +784,11 @@ fn system_agent_is_user_managed(name: &str, install_url: &str) -> AcpError {
 /// For Binary agents: checks platform support and that the binary is
 /// already cached locally.
 pub async fn verify_agent_installed(agent_type: AgentType) -> Result<(), AcpError> {
+    // Extension seam (§3.3, D2): an extension's agent is ready when its
+    // declaration can be prepared, not when a command is found.
+    if agent_type.is_extension_agent() {
+        return crate::acp::ext_agent::verify_extension_agent(agent_type).await;
+    }
     let meta = registry::get_agent_meta(agent_type);
     match meta.distribution {
         registry::AgentDistribution::Npx { cmd, .. } => {
@@ -7701,6 +7706,36 @@ pub async fn acp_pi_set_project_trust_core(
     .map_err(|e| AcpError::protocol(format!("trust write task failed: {e}")))?
 }
 
+/// Trust `path` for Cursor, which (from 2026.12.14-b001b4d) refuses to open a
+/// session in a folder it does not trust — see
+/// [`crate::acp::cursor_workspace_trust`].
+///
+/// Writes the marker Cursor's own interactive trust prompt writes, in the
+/// projects directory of the Cursor codeg launches (its `CURSOR_DATA_DIR`, if
+/// the agent's settings set one). Runs only from the user's "Trust folder" on
+/// the `cursor_workspace_trust_required` notification: codeg never trusts a
+/// folder on its own. `path` is the folder Cursor named in its refusal (an
+/// absolute path to an existing folder), used exactly as given — not trimmed,
+/// for the same reason as pi's, and not resolved again (see
+/// `trust_workspace_at`). Returns the path now trusted.
+#[codeg_macros::boxed_async]
+pub async fn acp_cursor_trust_workspace_core(
+    db: &AppDatabase,
+    path: String,
+) -> Result<String, AcpError> {
+    let env = agent_setting_service::load_agent_env(&db.conn, AgentType::Cursor).await;
+    tokio::task::spawn_blocking(move || {
+        let workspace = Path::new(&path);
+        let projects = crate::acp::cursor_workspace_trust::projects_dir_for_env(&env, workspace)
+            .ok_or_else(|| {
+                AcpError::protocol("cannot trust the folder: no home directory for Cursor")
+            })?;
+        crate::acp::cursor_workspace_trust::trust_workspace_at(&projects, workspace)
+    })
+    .await
+    .map_err(|e| AcpError::protocol(format!("trust write task failed: {e}")))?
+}
+
 /// Serializes codeg's own trust writes. Two surfaces can issue them at once —
 /// the approval banner and the settings list's revoke buttons — and the write is
 /// a read-modify-write, so without this one call could drop the entry another
@@ -9479,7 +9514,7 @@ async fn hermes_setup_argvs() -> (Vec<String>, Vec<String>) {
         // Unreachable: Hermes is always an Npx distribution. Fall through to
         // the npx guidance with the same pinned spec so a future match-arm
         // change can't resurrect a stale recipe.
-        _ => "hermes-agent@0.23.6",
+        _ => "hermes-agent@1.0.4",
     };
     (
         hermes_npx_argv(package, &["acp", "--setup"]),
@@ -13122,6 +13157,8 @@ pub struct ConnectSelection {
     pub config_values: BTreeMap<String, String>,
     /// The conversation row resolved for this connect; `None` for a draft.
     pub row_id: Option<i32>,
+    /// That row's folder; `None` without a row.
+    pub folder_id: Option<i32>,
     /// The row's pending composer mode, restored onto the connection.
     pub composer_mode_id: Option<String>,
 }
@@ -13158,6 +13195,7 @@ pub async fn resolve_connect_selection(
         mode_id: client_mode_id,
         config_values: client_config_values,
         row_id: None,
+        folder_id: None,
         composer_mode_id: None,
     };
     let _guard = manager.selection.lock().await;
@@ -13216,6 +13254,7 @@ async fn resolve_connect_selection_tx(
             mode_id: stored.mode_id,
             config_values: stored.config_values,
             row_id: Some(row.id),
+            folder_id: Some(row.folder_id),
             composer_mode_id: stored.composer_mode_id,
         });
     }
@@ -13235,11 +13274,13 @@ async fn resolve_connect_selection_tx(
                 mode_id: mode,
                 config_values: values,
                 row_id: Some(row.id),
+                folder_id: Some(row.folder_id),
                 composer_mode_id: None,
             }
         } else {
             ConnectSelection {
                 row_id: Some(row.id),
+                folder_id: Some(row.folder_id),
                 ..Default::default()
             }
         }
@@ -13251,11 +13292,13 @@ async fn resolve_connect_selection_tx(
         if automation.is_some() {
             ConnectSelection {
                 row_id: Some(row.id),
+                folder_id: Some(row.folder_id),
                 ..Default::default()
             }
         } else {
             ConnectSelection {
                 row_id: Some(row.id),
+                folder_id: Some(row.folder_id),
                 ..client.clone()
             }
         }
@@ -13356,8 +13399,17 @@ pub async fn spawn_and_bind_conversation_selection(
         &mut selection.config_values,
     )
     .await;
+    // The resolved row (and its folder) are told to `session.open.before`
+    // and the extensions' session events; binding is unchanged (below). A
+    // draft has no row yet: its folder is the one it is opened in, when the
+    // working directory is a workspace folder's path.
+    let folder_id = match selection.folder_id {
+        Some(folder_id) => Some(folder_id),
+        None => draft_folder_id(db, working_dir.as_deref()).await,
+    };
     let connection_id = manager
-        .spawn_agent(
+        .spawn_agent_for_conversation(
+            crate::acp::ext_launch::LaunchPurpose::Session,
             agent_type,
             working_dir,
             session_id,
@@ -13366,6 +13418,8 @@ pub async fn spawn_and_bind_conversation_selection(
             emitter,
             selection.mode_id.clone(),
             selection.config_values.clone(),
+            selection.row_id,
+            folder_id,
         )
         .await?;
     // Before returning, so a setter right after connect finds the binding.
@@ -13383,6 +13437,28 @@ pub async fn spawn_and_bind_conversation_selection(
     })
 }
 
+/// The workspace folder a draft opened in `working_dir` belongs to: the live
+/// folder whose path is exactly `working_dir` (a draft's working directory is
+/// its folder's stored path). `None` without a working directory, when no
+/// folder has that path, or when the lookup fails (only the extensions are
+/// told it; the connection does not depend on it).
+async fn draft_folder_id(
+    db: &sea_orm::DatabaseConnection,
+    working_dir: Option<&str>,
+) -> Option<i32> {
+    let path = working_dir.filter(|path| !path.is_empty())?;
+    match crate::db::service::folder_service::live_folder_id_by_path(db, path).await {
+        Ok(folder_id) => folder_id,
+        Err(error) => {
+            tracing::debug!(
+                target: "codeg_lib::commands::acp",
+                "[ACP] draft folder lookup failed: {error}"
+            );
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod connect_selection_tests {
     use super::*;
@@ -13395,6 +13471,26 @@ mod connect_selection_tests {
         v.insert("model".to_string(), "default-model".to_string());
         v.insert("effort".to_string(), "high".to_string());
         (Some("default-mode".to_string()), v)
+    }
+
+    #[tokio::test]
+    async fn a_draft_is_told_the_folder_whose_path_it_opens_in() {
+        let db = fresh_in_memory_db().await;
+        let path = "/tmp/codeg-draft-folder";
+        let folder = seed_folder(&db, path).await;
+        assert_eq!(draft_folder_id(&db.conn, Some(path)).await, Some(folder));
+        // Only an exact path: a subdirectory or another path is no folder.
+        assert_eq!(
+            draft_folder_id(&db.conn, Some("/tmp/codeg-draft-folder/sub")).await,
+            None
+        );
+        assert_eq!(draft_folder_id(&db.conn, Some("")).await, None);
+        assert_eq!(draft_folder_id(&db.conn, None).await, None);
+        // A folder removed from the workspace is not one.
+        crate::db::service::folder_service::soft_delete_folder(&db.conn, folder)
+            .await
+            .unwrap();
+        assert_eq!(draft_folder_id(&db.conn, Some(path)).await, None);
     }
 
     #[tokio::test]
@@ -13433,6 +13529,8 @@ mod connect_selection_tests {
         assert_eq!(sel.mode_id, None);
         assert_eq!(sel.config_values, values);
         assert_eq!(sel.row_id, Some(conv.id));
+        // The row's folder rides along for `session.open.before`.
+        assert_eq!(sel.folder_id, Some(folder));
         assert_eq!(sel.composer_mode_id.as_deref(), Some("plan"));
     }
 
@@ -13605,11 +13703,19 @@ pub async fn acp_prompt(
     // An edited message: cut the session back to just before the message it
     // replaces, in the same step (see `crate::acp::rewind`).
     rewind: Option<crate::acp::rewind::RewindTarget>,
+    // A queued prompt sent by the one-shot handle its admission left (plan
+    // §7.3); `blocks` is then ignored.
+    prompt_handle: Option<crate::acp::types::PromptHandle>,
     db: State<'_, crate::db::AppDatabase>,
     manager: State<'_, ConnectionManager>,
-) -> Result<(), AcpError> {
-    match rewind {
-        Some(rewind) => {
+) -> Result<crate::acp::types::PromptSendOutcome, AcpError> {
+    let outcome = match (rewind, prompt_handle) {
+        (Some(_), Some(_)) => {
+            return Err(AcpError::protocol(
+                "a prompt handle cannot carry an edited message's rewind".to_string(),
+            ));
+        }
+        (Some(rewind), None) => {
             manager
                 .send_prompt_linked_rewinding(
                     &db,
@@ -13622,7 +13728,19 @@ pub async fn acp_prompt(
                 )
                 .await?
         }
-        None => {
+        (None, Some(handle)) => {
+            manager
+                .send_prompt_by_handle(
+                    &db,
+                    &connection_id,
+                    handle,
+                    folder_id,
+                    conversation_id,
+                    client_message_id,
+                )
+                .await?
+        }
+        (None, None) => {
             manager
                 .send_prompt_linked_with_message_id(
                     &db,
@@ -13632,14 +13750,55 @@ pub async fn acp_prompt(
                     conversation_id,
                     None,
                     client_message_id,
+                    crate::acp::prompt_admission::PromptSource::user(),
                 )
                 .await?
         }
     };
     // A person typed this in a codeg window: a dispatch they write in is
-    // theirs from now on.
-    crate::acp::pa_bridge::note_owner_prompt(&connection_id, conversation_id);
-    Ok(())
+    // theirs from now on — once it went out.
+    if matches!(
+        outcome,
+        crate::acp::types::PromptSendOutcome::Admitted { .. }
+    ) {
+        crate::acp::pa_bridge::note_owner_prompt(&connection_id, conversation_id);
+    }
+    Ok(outcome)
+}
+
+/// "View original" for a prompt an extension rewrote (plan §7.3 "显示"):
+/// the person's own text and the rewriting extensions, for the conversation's
+/// send id (`MessageTurn::send_id`, the `prompt_rewritten` event's
+/// `send_id`). Looked up exactly by `(conversation_id, send_id)`; a row that
+/// is not there (never rewritten, the conversation deleted) is `None`, not an
+/// error. Shared by the Tauri command and the web handler.
+#[codeg_macros::boxed_async]
+pub async fn acp_get_prompt_original_core(
+    db: &AppDatabase,
+    conversation_id: i32,
+    send_id: &str,
+) -> Result<Option<crate::acp::types::PromptOriginal>, AcpError> {
+    let record = crate::acp::prompt_admission::load_prompt_rewrite(&db.conn, conversation_id, send_id)
+        .await
+        .map_err(AcpError::from)?;
+    Ok(record.map(|record| crate::acp::types::PromptOriginal {
+        original: record.original_text,
+        extensions: record
+            .extensions
+            .iter()
+            .map(|instance| instance.to_string())
+            .collect(),
+    }))
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_get_prompt_original(
+    conversation_id: i32,
+    send_id: String,
+    db: State<'_, AppDatabase>,
+) -> Result<Option<crate::acp::types::PromptOriginal>, AcpError> {
+    acp_get_prompt_original_core(&db, conversation_id, &send_id).await
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -13808,7 +13967,7 @@ pub async fn acp_respond_permission(
     request_id: String,
     option_id: String,
     manager: State<'_, ConnectionManager>,
-) -> Result<(), AcpError> {
+) -> Result<crate::acp::ext_permission::PermissionSettlement, AcpError> {
     manager
         .respond_permission(&connection_id, &request_id, &option_id)
         .await
@@ -14392,7 +14551,14 @@ pub async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgentInfo>,
             // today, customs only when the user declared the shared
             // `.agents/skills` store.
             skills_capable: skill_storage_spec(agent_type).is_some(),
+            // Extension agents are merged in afterwards (`ext_agent`).
+            extension: None,
         });
+    }
+    // Extension seam (§3.3): the agents active extensions contribute, which
+    // the custom registry never holds; none while extensions are off.
+    if crate::acp::ext_agent::lists_extension_agents() {
+        crate::acp::ext_agent::merge_extension_agents(db, &mut agents).await?;
     }
 
     agents.sort_by(|a, b| {
@@ -15271,6 +15437,17 @@ pub async fn acp_pi_set_project_trust(
     trusted: Option<bool>,
 ) -> Result<(), AcpError> {
     acp_pi_set_project_trust_core(&db, workspace, trusted).await
+}
+
+/// Trust a folder for Cursor (writes Cursor's own trust marker). Only ever
+/// called from the user's "Trust folder" on Cursor's trust refusal.
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_cursor_trust_workspace(
+    db: tauri::State<'_, AppDatabase>,
+    path: String,
+) -> Result<String, AcpError> {
+    acp_cursor_trust_workspace_core(&db, path).await
 }
 
 /// Record that the user reviewed an existing grant and chose to keep it, which
@@ -16838,6 +17015,64 @@ mod zcode_skills_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "View original" reads the rewrite a send id names, exactly; an unknown
+    /// send id, or one of another conversation, is `None`.
+    #[tokio::test]
+    async fn admission_get_prompt_original_reads_the_original_by_send_id() {
+        use crate::acp::prompt_admission::{record_prompt_rewrite, PromptRewriteRecord};
+        use crate::db::test_helpers;
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/x2-original").await;
+        let conversation_id =
+            test_helpers::seed_conversation(&db, folder_id, AgentType::ClaudeCode).await;
+        let other = test_helpers::seed_conversation(&db, folder_id, AgentType::ClaudeCode).await;
+        record_prompt_rewrite(
+            &db.conn,
+            &PromptRewriteRecord {
+                conversation_id,
+                send_id: "sr-1".into(),
+                rewritten_text_sha256: "0".repeat(64),
+                original_text: "fix it".into(),
+                original_blocks: None,
+                extensions: vec![
+                    "acme.board".parse().expect("an instance id"),
+                    "dev:acme.jira".parse().expect("an instance id"),
+                ],
+                created_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .expect("recorded");
+
+        let original = acp_get_prompt_original_core(&db, conversation_id, "sr-1")
+            .await
+            .expect("read");
+        assert_eq!(
+            original,
+            Some(crate::acp::types::PromptOriginal {
+                original: "fix it".into(),
+                extensions: vec!["acme.board".into(), "dev:acme.jira".into()],
+            })
+        );
+        let wire = serde_json::to_value(original.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"original": "fix it", "extensions": ["acme.board", "dev:acme.jira"]})
+        );
+        assert_eq!(
+            acp_get_prompt_original_core(&db, conversation_id, "sr-2")
+                .await
+                .expect("read"),
+            None
+        );
+        assert_eq!(
+            acp_get_prompt_original_core(&db, other, "sr-1")
+                .await
+                .expect("read"),
+            None
+        );
+    }
 
     /// A Codex model catalog refresh that fails after an install is logged
     /// and leaves the install as it went: the install path awaits nothing it
@@ -21276,7 +21511,7 @@ wire_api = "chat"
     // version is also the recorded fallback when detection comes up empty.
     #[test]
     fn hermes_custom_version_spec_keeps_lifecycle_scripts_and_records_its_version() {
-        let spec = build_npm_install_spec("hermes-agent@0.23.6", Some("0.24.0")).unwrap();
+        let spec = build_npm_install_spec("hermes-agent@1.0.4", Some("0.24.0")).unwrap();
         assert_eq!(spec, "hermes-agent@0.24.0");
         assert!(npm_package_requires_scripts(&spec));
         assert!(npm_package_bootstraps_runtime(&spec));
@@ -23132,11 +23367,11 @@ wire_api = "chat"
     fn installs_name_the_packages_whose_scripts_npm_must_run() {
         for (specs, name) in [
             (
-                &["hermes-agent@0.23.6", "hermes-agent@0.24.0", "hermes-agent"][..],
+                &["hermes-agent@1.0.4", "hermes-agent@0.24.0", "hermes-agent"][..],
                 "hermes-agent",
             ),
             (
-                &["@xai-official/grok@1.0.106", "@xai-official/grok"][..],
+                &["@xai-official/grok@1.0.112", "@xai-official/grok"][..],
                 "@xai-official/grok",
             ),
         ] {
@@ -23161,16 +23396,16 @@ wire_api = "chat"
             assert!(npm_run_scripts_args(spec).is_empty(), "{spec}");
         }
         // Grok's postinstall downloads nothing and leaves no runtime to check.
-        assert!(!npm_package_bootstraps_runtime("@xai-official/grok@1.0.106"));
+        assert!(!npm_package_bootstraps_runtime("@xai-official/grok@1.0.112"));
         assert_eq!(
-            hermes_npx_argv("hermes-agent@0.23.6", &["acp", "--setup"]),
+            hermes_npx_argv("hermes-agent@1.0.4", &["acp", "--setup"]),
             [
                 "npx",
                 "-y",
                 "--ignore-scripts=false",
                 "--allow-scripts=hermes-agent",
                 "--package",
-                "hermes-agent@0.23.6",
+                "hermes-agent@1.0.4",
                 "hermes",
                 "acp",
                 "--setup",
@@ -23197,7 +23432,7 @@ wire_api = "chat"
                     .expect("npx recipe must pin via --package");
                 assert_eq!(
                     argv.get(pkg_idx + 1).map(String::as_str),
-                    Some("hermes-agent@0.23.6")
+                    Some("hermes-agent@1.0.4")
                 );
                 assert_eq!(argv.get(pkg_idx + 2).map(String::as_str), Some("hermes"));
             } else {
@@ -23809,7 +24044,7 @@ model = "gpt"
             )
         };
 
-        let annotated = annotate_npm_bootstrap_failure("hermes-agent@0.23.6", download());
+        let annotated = annotate_npm_bootstrap_failure("hermes-agent@1.0.4", download());
         let text = annotated.to_string();
         assert!(text.contains("fetch failed"), "keeps the original error");
         assert!(text.contains("HTTP(S)_PROXY"), "adds the proxy hint");
@@ -23819,7 +24054,7 @@ model = "gpt"
         // whose postinstall codeg also runs but which downloads nothing.
         for other in [
             "@zed-industries/claude-code-acp",
-            "@xai-official/grok@1.0.106",
+            "@xai-official/grok@1.0.112",
         ] {
             let other = annotate_npm_bootstrap_failure(other, download());
             assert!(!other.to_string().contains("HTTP(S)_PROXY"));
@@ -23827,7 +24062,7 @@ model = "gpt"
 
         // A hermes failure that isn't a download stays untouched.
         let permissions = annotate_npm_bootstrap_failure(
-            "hermes-agent@0.23.6",
+            "hermes-agent@1.0.4",
             AcpError::Protocol("failed to install npm package globally: EACCES".to_string()),
         );
         assert!(!permissions.to_string().contains("HTTP(S)_PROXY"));

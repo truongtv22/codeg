@@ -513,10 +513,11 @@ pub struct SessionState {
     ///
     /// 仅后端内部使用，不序列化。
     pub antigravity_auth_method: Option<&'static str>,
-    /// The usage-limits report this Claude session's own rate-limit figures
-    /// go to, and the login it started on (`usage_limits::claude_binding`).
-    /// Set shortly after launch; `None` for any other agent, or a Claude
-    /// that runs on a key or gateway.
+    /// The usage-limits report this Claude or Codex session's own rate-limit
+    /// figures go to, and the login it started on
+    /// (`usage_limits::claude_binding` / `codex_binding`). Set shortly after
+    /// launch; `None` for any other agent, or one that runs on a key, a
+    /// gateway or another provider.
     pub usage_limits_binding: Option<crate::usage_limits::PassiveBinding>,
     /// Pi's native `enabledModels` scope for this launch. The ACP adapter
     /// advertises every authenticated model, so the connection layer applies
@@ -596,6 +597,22 @@ pub struct SessionState {
     /// conversation (`ConnectionManager::bind_selection_conversation`).
     /// Backend-internal; not serialized.
     pub selection_conversation_id: Option<i32>,
+    /// The saved conversation this connection was opened for, and its folder,
+    /// when its caller knew them (`SpawnSeed::conversation_id`): what the
+    /// extensions' session events name until the first prompt links the row
+    /// (`conversation_id`). Never a link; backend-internal; not serialized.
+    pub opened_conversation_id: Option<i32>,
+    /// See `opened_conversation_id`.
+    pub opened_folder_id: Option<i32>,
+    /// How often the connection was stopped (`ConnectionManager::cancel`,
+    /// `stop_work`). A prompt whose extension admission began before a stop
+    /// is void (extensions plan §7.1, §7.3: stopped while admitted, nothing
+    /// goes out). Backend-internal; not serialized.
+    pub admission_cancels: u64,
+    /// Woken (`notify_waiters`) each time `admission_cancels` grows, so an
+    /// admission still waiting for slow extension hooks ends at the stop
+    /// instead of after the hooks. Backend-internal; not serialized.
+    pub admission_stopped: Arc<tokio::sync::Notify>,
     /// A mode the user picked in a tab's composer that the tab applies at its
     /// next send (legacy-modes picks are deferred to send time), recorded so a
     /// close-and-reopen without sending keeps the pick. Never sent to the
@@ -839,6 +856,16 @@ pub struct SessionState {
     /// `last_assistant_text`.
     pub last_turn_progress: Option<DelegationProgress>,
 
+    /// The just-completed turn's failure, in the agent's words: the
+    /// `LiveMessage::turn_error` a terminal `SessionFailure` set while it ran,
+    /// captured at TurnComplete beside `last_assistant_text`. An adapter that
+    /// reports a failed turn this way still ends it `end_turn` (claude-agent-acp
+    /// for a used-up window, an overloaded API, and from 0.117.1 a 403), so the
+    /// lifecycle subscriber reads this to resolve a delegation child as failed
+    /// rather than as an empty success. Backend-internal, like
+    /// `last_assistant_text`.
+    pub last_turn_error: Option<String>,
+
     /// The in-flight user prompt for the current turn, captured from
     /// `AcpEvent::UserMessage` and cleared on `TurnComplete` (alongside
     /// `live_message`). Carried on `to_snapshot()` so a client attaching
@@ -983,6 +1010,27 @@ pub struct SessionState {
     /// Which writer owns the conversation-status write of a `TurnComplete`,
     /// keyed by that event's envelope `seq`. See [`Self::claim_turn_status`].
     pub turn_status_claim: Option<(u64, TurnStatusWriter)>,
+
+    /// Extension instructions (extensions plan §7.2, deltas D69) for an agent
+    /// that does not take `systemPrompt`: one extension-context frame per
+    /// extension, waiting for the first prompt that actually goes out, which
+    /// takes them (`ext_launch::take_pending_instructions`) and puts them back
+    /// if it is never written. Filled by the handshake and by a fork's own
+    /// `session.open.before`; a steer never takes them. Empty while
+    /// extensions are off. Never on the snapshot.
+    pub pending_extension_instructions: Vec<crate::acp::types::PromptInputBlock>,
+
+    /// Whether the agent advertised `sessionCapabilities.systemPrompt` in its
+    /// `initialize` answer: a fork's own instructions go the same way the
+    /// launch's went. Set by the handshake. Never on the snapshot.
+    pub ext_system_prompt_supported: bool,
+
+    /// The order and cancellation of the host-tool calls an extension's
+    /// `hostTool.before` hook sees on this connection
+    /// ([`crate::acp::ext_host_tool::HostToolQueue`]): the conversation
+    /// loop's cancel paths cancel the calls still waiting. Unused while
+    /// extensions are off. Never on the snapshot.
+    pub ext_host_tools: crate::acp::ext_host_tool::HostToolQueue,
 }
 
 /// The two writers of a `TurnComplete`'s conversation status.
@@ -1092,6 +1140,10 @@ impl SessionState {
             selectors_ready: false,
             selectors_settling: true,
             selection_conversation_id: None,
+            opened_conversation_id: None,
+            opened_folder_id: None,
+            admission_cancels: 0,
+            admission_stopped: Arc::new(tokio::sync::Notify::new()),
             composer_mode_id: None,
             composer_mode_touched: false,
             selection_finalized: false,
@@ -1123,6 +1175,7 @@ impl SessionState {
             last_assistant_text: None,
             last_turn_completed_at: None,
             last_turn_progress: None,
+            last_turn_error: None,
             pending_user_message: None,
             pending_user_message_started_at: None,
             turn_in_flight: false,
@@ -1141,6 +1194,9 @@ impl SessionState {
             personal_agent: false,
             reply_turns: Default::default(),
             turn_status_claim: None,
+            pending_extension_instructions: Vec::new(),
+            ext_system_prompt_supported: false,
+            ext_host_tools: Default::default(),
         }
     }
 
@@ -1496,6 +1552,10 @@ impl SessionState {
             AcpEvent::RewindSupported { supported } => {
                 self.rewind_supported = *supported;
             }
+            // The binding it names is written with it, under the same lock
+            // (`connection::spawn_agent_connection`); the snapshot reads the
+            // report id from the binding.
+            AcpEvent::UsageLimitsReport { .. } => {}
             AcpEvent::AvailableCommands { commands } => {
                 self.available_commands = commands.clone();
             }
@@ -1770,6 +1830,8 @@ impl SessionState {
                 if self.turn_in_flight || self.live_message.is_some() {
                     self.last_assistant_text = None;
                     self.last_turn_progress = self.turn_progress();
+                    self.last_turn_error =
+                        self.live_message.as_ref().and_then(|live| live.turn_error.clone());
                     self.last_turn_completed_at = Some(Utc::now());
                 }
                 if let Some(live) = self.live_message.as_ref() {
@@ -1843,7 +1905,9 @@ impl SessionState {
                 self.pending_plan_approval = None;
                 self.status = ConnectionStatus::Connected;
             }
-            AcpEvent::UserMessage { message_id, blocks } => {
+            AcpEvent::UserMessage {
+                message_id, blocks, ..
+            } => {
                 // Capture the in-flight user prompt so a client attaching
                 // mid-turn renders the user turn from the snapshot (the
                 // one-shot event won't replay for it). Cleared on TurnComplete.
@@ -1869,7 +1933,13 @@ impl SessionState {
                 // starts with a clean slate. The previous turn's notes (read or
                 // not) are history at this point; the frontend's "agent didn't
                 // read your note → resend" fallback already had its post-turn
-                // window before this next prompt arrives.
+                // window before this next prompt arrives. What prompt
+                // admission kept beside a pulled note goes with it (a note
+                // exchanged for a resend keeps its original under its handle).
+                crate::acp::prompt_admission::forget_pending_feedback(
+                    &self.connection_id,
+                    self.feedback.iter().map(|note| note.id.as_str()),
+                );
                 self.feedback.clear();
                 // A new user turn supersedes any stale pending question.
                 self.pending_question = None;
@@ -2186,6 +2256,7 @@ impl SessionState {
             | AcpEvent::TurnRetrying { .. }
             | AcpEvent::NativeSessionTitle { .. }
             | AcpEvent::TranscriptRolledOver { .. }
+            | AcpEvent::PromptRewritten { .. }
             | AcpEvent::UserPromptSent { .. } => {
                 // 这些事件不直接修改 SessionState 的可见字段。
                 // UserPromptSent 是纯通知事件，仅供 chat-channel 推送消费。
@@ -2944,6 +3015,10 @@ impl SessionState {
             remote_control: self.remote_control.clone(),
             fork_supported: self.fork_supported,
             rewind_supported: self.rewind_supported,
+            usage_report_id: self
+                .usage_limits_binding
+                .as_ref()
+                .map(|binding| binding.report_id.clone()),
             available_commands: self.available_commands.clone(),
             selectors_ready: self.selectors_ready,
             composer_mode_id: self.composer_mode_id.clone(),
@@ -3187,6 +3262,12 @@ pub struct LiveSessionSnapshot {
     /// shape; the frontend reads a missing key as false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rewind_supported: bool,
+    /// The usage-limits report this session's own login draws on (see
+    /// `SessionState.usage_limits_binding` and the `usage_limits_report`
+    /// event). Omitted when there is none, so the common snapshot keeps its
+    /// pre-feature wire shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_report_id: Option<String>,
     pub available_commands: Vec<AvailableCommandInfo>,
     pub selectors_ready: bool,
     /// The composer's pending mode pick (see `SessionState.composer_mode_id`).
@@ -3552,6 +3633,7 @@ mod tests {
         s.apply_event(&AcpEvent::UserMessage {
             message_id: "m1".into(),
             blocks: vec![],
+            origin: None,
         });
         assert!(s.session_failures.values().all(|f| f.resolved));
         s.apply_event(&failure("t1:error", 2, "error", "stale replay"));
@@ -3987,6 +4069,52 @@ mod tests {
         assert_eq!(texts(&s), vec!["Let me look.\n\nSources: x".to_string()]);
     }
 
+    /// The failure a terminal record told during the turn outlives its
+    /// `TurnComplete` beside the turn's answer, for the lifecycle subscriber
+    /// to resolve a delegation child as failed (claude-agent-acp ends such a
+    /// turn `end_turn`). The next turn that ends cleanly drops it.
+    #[test]
+    fn a_turns_terminal_failure_is_kept_at_turn_complete() {
+        let failure = |id: &str, severity: &str| AcpEvent::SessionFailure {
+            record: SessionFailureRecord {
+                id: id.into(),
+                revision: 1,
+                category: "service".into(),
+                severity: severity.into(),
+                title: "Failed to authenticate. API Error: 403".into(),
+                details: None,
+                actions: vec!["retry".into()],
+                resolved: false,
+                echoed_in_reply: false,
+            },
+        };
+        let turn_complete = || AcpEvent::TurnComplete {
+            origin: Default::default(),
+            session_id: "s".into(),
+            stop_reason: "end_turn".into(),
+            agent_type: "claude_code".into(),
+        };
+        let mut s = fresh_state();
+        s.turn_in_flight = true;
+        s.apply_event(&failure("t1:error", "error"));
+        s.apply_event(&turn_complete());
+        assert_eq!(
+            s.last_turn_error.as_deref(),
+            Some("Failed to authenticate. API Error: 403")
+        );
+
+        // A retry warning is no failure of the turn.
+        s.turn_in_flight = true;
+        s.apply_event(&AcpEvent::ContentDelta {
+            text: "fine".into(),
+            parent_tool_use_id: None,
+        });
+        s.apply_event(&failure("t2:retry", "warning"));
+        s.apply_event(&turn_complete());
+        assert_eq!(s.last_turn_error, None);
+        assert_eq!(s.last_assistant_text.as_deref(), Some("fine"));
+    }
+
     /// A transient failure Antigravity is about to be asked to continue past
     /// (`TurnRetrying::echoed_in_reply`): its words leave the reply, which
     /// ends a paragraph for the continued run to stream on into, past a
@@ -4218,6 +4346,7 @@ mod tests {
         s.apply_event(&AcpEvent::UserMessage {
             message_id: "m1".into(),
             blocks: vec![],
+            origin: None,
         });
         assert!(s.pending_plan_approval.is_none());
     }
@@ -4292,6 +4421,8 @@ mod tests {
         use crate::models::message::{ContentBlock, MessageTurn, TurnRole};
         fn turn(role: TurnRole, blocks: Vec<ContentBlock>) -> MessageTurn {
             MessageTurn {
+                send_id: None,
+                extension_appended: Vec::new(),
                 id: "bg-0-0".into(),
                 role,
                 blocks,
@@ -4410,6 +4541,7 @@ mod tests {
             blocks: vec![UserMessageBlock::Text {
                 text: text.to_string(),
             }],
+            origin: None,
         }
     }
 
@@ -4598,6 +4730,32 @@ mod tests {
     /// and it goes when the adapter turns it off, when the connection moves to
     /// another session (codeg closes the one a fork leaves, and its CLI with
     /// it), and when the connection dies.
+    /// The usage report of the session's own login reaches the snapshot from
+    /// its binding, and is left out while there is none.
+    #[test]
+    fn snapshot_carries_the_usage_report_the_sessions_login_draws_on() {
+        let mut s = fresh_state();
+        assert!(
+            !serde_json::to_string(&s.to_snapshot())
+                .expect("serialize")
+                .contains("usage_report_id"),
+            "no binding: the snapshot keeps its pre-feature wire shape"
+        );
+
+        s.usage_limits_binding = Some(crate::usage_limits::PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:work".into(),
+            fingerprint: None,
+        });
+        s.apply_event(&AcpEvent::UsageLimitsReport {
+            report_id: "claude:work".into(),
+        });
+        let back: LiveSessionSnapshot =
+            serde_json::from_str(&serde_json::to_string(&s.to_snapshot()).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(back.usage_report_id.as_deref(), Some("claude:work"));
+    }
+
     #[test]
     fn snapshot_carries_remote_control_while_its_cli_runs() {
         let on = || AcpEvent::RemoteControl {

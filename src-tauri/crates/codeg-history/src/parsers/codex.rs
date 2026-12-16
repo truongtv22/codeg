@@ -5934,6 +5934,12 @@ impl CodexParser {
             &task_start_markers
         };
         fold_shell_session_polls(&mut messages, &poll_origins);
+        // Drops the messages that were only a heartbeat block, so it runs
+        // ahead of the merge below; after the promotion and dedupe passes,
+        // which compare the raw text of a record's twins.
+        if matches!(self.text, CodexText::Display) {
+            drop_heartbeat_blocks(&mut messages);
+        }
         // After every pass that drops messages, so it sees every pair of cards
         // they leave touching.
         merge_touching_thinking_cards(&mut messages, turn_starts);
@@ -6388,6 +6394,39 @@ fn render_agent_message_citations(messages: &mut [UnifiedMessage], cwd: &str) {
             }
         }
     }
+}
+
+/// The Codex App automation's heartbeat block at the end of an agent message,
+/// dropped as codex-acp 2.14.0 drops it live and on replay
+/// ([`super::codex_heartbeat`]); the same two places as the citations below.
+/// A message that was nothing but the block (and carries no usage) goes
+/// altogether, as the adapter's replay sends no chunk for it.
+fn drop_heartbeat_blocks(messages: &mut Vec<UnifiedMessage>) {
+    messages.retain_mut(|message| {
+        if !matches!(message.role, MessageRole::Assistant)
+            || !is_agent_prose_message_id(&message.id)
+        {
+            return true;
+        }
+        let mut stripped = false;
+        for block in &mut message.content {
+            if let ContentBlock::Text { text } = block {
+                if let std::borrow::Cow::Owned(visible) =
+                    super::codex_heartbeat::strip_heartbeat_block(text)
+                {
+                    *text = visible;
+                    stripped = true;
+                }
+            }
+        }
+        if !stripped {
+            return true;
+        }
+        message
+            .content
+            .retain(|block| !matches!(block, ContentBlock::Text { text } if text.is_empty()));
+        !message.content.is_empty() || message.usage.is_some()
+    });
 }
 
 /// Only the source assistant message can name a fork point. Tool output
@@ -8011,7 +8050,23 @@ fn decode_user_text(raw: &str) -> std::borrow::Cow<'_, str> {
 /// blocks go through this one function, so a record decodes the same on every
 /// path that compares or counts it.
 fn normalize_user_text(raw: &str) -> String {
-    strip_blocked_resource_mentions(&decode_user_text(raw))
+    let decoded = decode_user_text(raw);
+    let mut text = strip_blocked_resource_mentions(&decoded);
+    // The clean-up above strips every internal frame, the `send-ref v1` frame
+    // of a prompt an extension rewrote included — before the shared layer
+    // (`RouteSanitized`) can read its send id. Its bytes go back on the end,
+    // verbatim, for that layer to read and strip (plan §7.3) — only behind
+    // text the person wrote: a record holding nothing but frames (an adapter
+    // that stores each ACP text block as its own record) stays empty, so the
+    // frame-only filters still drop it and its send id is simply not
+    // recovered (no marker, never a phantom turn).
+    if !text.is_empty() {
+        if let Some(frame) = crate::acp::agent_mentions::first_send_ref_frame(&decoded) {
+            text.push_str("\n\n");
+            text.push_str(frame);
+        }
+    }
+    text
 }
 
 fn strip_blocked_resource_mentions(input: &str) -> String {
@@ -8036,6 +8091,8 @@ fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
 
         if matches!(msg.role, MessageRole::User) {
             turns.push(MessageTurn {
+                send_id: None,
+                extension_appended: Vec::new(),
                 id: format!("turn-{}", turns.len()),
                 role: TurnRole::User,
                 blocks: msg.content.clone(),
@@ -8051,6 +8108,8 @@ fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
             i += 1;
         } else if matches!(msg.role, MessageRole::System) {
             turns.push(MessageTurn {
+                send_id: None,
+                extension_appended: Vec::new(),
                 id: format!("turn-{}", turns.len()),
                 role: TurnRole::System,
                 blocks: msg.content.clone(),
@@ -8092,6 +8151,8 @@ fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
             }
 
             turns.push(MessageTurn {
+                send_id: None,
+                extension_appended: Vec::new(),
                 id: format!("turn-{}", turns.len()),
                 role: TurnRole::Assistant,
                 blocks,
@@ -18811,6 +18872,66 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A Codex App automation ends its answer with a heartbeat block, which
+    /// codex-acp 2.14.0 drops live and on replay; a reload drops it too. A
+    /// message that was only the block goes, and a user's text keeps one.
+    #[test]
+    fn a_reloaded_answer_drops_the_automation_heartbeat_block() {
+        const BLOCK: &str = "<heartbeat>\n<automation_id>daily-work-monitor</automation_id>\n\
+            <decision>DONT_NOTIFY</decision>\n<message>Nothing needs your attention.</message>\n\
+            </heartbeat>";
+        let reply = format!("All checks passed.\n\n{BLOCK}\n");
+        let content = jsonl(&[
+            record(
+                "2026-12-10T10:00:00Z",
+                "session_meta",
+                serde_json::json!({"id": "hb-1", "cwd": "/repo"}),
+            ),
+            record(
+                "2026-12-10T10:00:01Z",
+                "event_msg",
+                serde_json::json!({"type": "user_message", "message": format!("echo {BLOCK}")}),
+            ),
+            record(
+                "2026-12-10T10:00:02Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": reply}),
+            ),
+            record(
+                "2026-12-10T10:00:03Z",
+                "event_msg",
+                serde_json::json!({"type": "user_message", "message": "again"}),
+            ),
+            record(
+                "2026-12-10T10:00:04Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": "Still fine."}),
+            ),
+            record(
+                "2026-12-10T10:00:05Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": BLOCK}),
+            ),
+        ]);
+        let detail = parse_rollout("hb", &content, "hb-1");
+
+        assert_eq!(
+            turn_texts(&detail),
+            vec![
+                ("user", Some(format!("echo {BLOCK}"))),
+                ("assistant", Some("All checks passed.\n\n".into())),
+                ("user", Some("again".into())),
+                ("assistant", Some("Still fine.".into())),
+            ]
+        );
+        let texts = detail.turns[3]
+            .blocks
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::Text { .. }))
+            .count();
+        assert_eq!(texts, 1, "{:?}", detail.turns[3].blocks);
     }
 
     /// codex-acp rewrites agent messages only. A plan document, and a
