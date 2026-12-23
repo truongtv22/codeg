@@ -13569,6 +13569,7 @@ mod tests {
                 actions: Vec::new(),
                 resolved,
                 echoed_in_reply: false,
+                echoed_text: None,
             },
         }
     }
