@@ -2814,10 +2814,8 @@ export function MessageListView({
   )
   const activityFiles = useMemo(() => {
     if (!activityDemanded) return EMPTY_ACTIVITY_FILES
-    return mergeFileChangesFlat(
-      extractSessionFilesGrouped(timelineTurns.map((item) => item.turn))
-    )
-  }, [activityDemanded, timelineTurns])
+    return mergeFileChangesFlat(extractSessionFilesGrouped(loadedTurns))
+  }, [activityDemanded, loadedTurns])
 
   // The message the transcript is showing, which the navigator highlights:
   // the one at the top of the viewport (or the one whose reply is there), or
